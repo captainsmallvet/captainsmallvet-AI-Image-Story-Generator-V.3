@@ -13,7 +13,7 @@ export interface AILogEntry {
     fallbackPath: string[];
     latencyMs: number;
     keySource: 'client-header' | 'server-env' | 'direct-client' | 'client-storage';
-    status: 'success' | 'fallback_success' | 'error';
+    status: 'success' | 'fallback_success' | 'error' | 'cancelled';
     summary?: string;
     errorDetails?: string;
     environment: 'ai-studio-proxy' | 'direct-client';

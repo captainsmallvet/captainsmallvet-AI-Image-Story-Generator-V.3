@@ -69,6 +69,9 @@ export const FloatingMenu: React.FC<FloatingMenuProps> = ({
     // Determine status badge color
     const getStatusIndicator = () => {
         if (!latestLog) return { bg: 'bg-emerald-500', pulse: 'bg-emerald-400', label: 'Engine Ready' };
+        if (latestLog.status === 'cancelled') {
+            return { bg: 'bg-gray-400', pulse: 'bg-gray-300', label: 'Last Task Cancelled' };
+        }
         if (latestLog.status === 'error') {
             return { bg: 'bg-rose-500', pulse: 'bg-rose-400', label: 'Last Task Failed' };
         }

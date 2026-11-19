@@ -10,12 +10,10 @@ import {
     ReasoningModelKey 
 } from "../constants";
 import { 
-    buildSmartFallbackCascade, 
-    resolveModelName 
+    buildSmartFallbackCascade 
 } from "./centralModelService";
 import { 
-    shouldUseDirectClientCalls, 
-    isAiStudioEnvironment 
+    shouldUseDirectClientCalls 
 } from "../utils/environmentUtils";
 import { aiLogService } from "./aiLogService";
 
@@ -39,6 +37,57 @@ export const getActiveApiKey = (): string => {
 };
 
 /**
+ * Creates a standardized AbortError
+ */
+export const createAbortError = (message: string = 'Operation cancelled by user'): Error => {
+    const err = new Error(message);
+    err.name = 'AbortError';
+    return err;
+};
+
+/**
+ * Detects whether an error is a user-initiated cancellation / AbortError
+ */
+export const isAbortError = (err: unknown): boolean => {
+    if (!err) return false;
+    if (err instanceof DOMException && err.name === 'AbortError') return true;
+    if (err instanceof Error) {
+        if (err.name === 'AbortError') return true;
+        const msg = err.message.toLowerCase();
+        if (msg.includes('aborted') || msg.includes('cancelled by user') || msg.includes('canceled by user')) {
+            return true;
+        }
+    }
+    return false;
+};
+
+/**
+ * Wraps a promise so it rejects immediately when an AbortSignal fires
+ */
+const withAbortSignal = <T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> => {
+    if (!signal) return promise;
+    if (signal.aborted) return Promise.reject(createAbortError());
+
+    return new Promise<T>((resolve, reject) => {
+        const onAbort = () => {
+            reject(createAbortError());
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+
+        promise.then(
+            (val) => {
+                signal.removeEventListener('abort', onAbort);
+                resolve(val);
+            },
+            (err) => {
+                signal.removeEventListener('abort', onAbort);
+                reject(err);
+            }
+        );
+    });
+};
+
+/**
  * Internal helper to get a fresh AI client with the most up-to-date key
  */
 const getAi = () => {
@@ -59,8 +108,26 @@ async function runWithClientCascade<T>(
     actionName: string,
     requestedModel: string,
     taskType: 'text' | 'image',
-    executor: (ai: GoogleGenAI, model: string) => Promise<T>
+    executor: (ai: GoogleGenAI, model: string, signal?: AbortSignal) => Promise<T>,
+    signal?: AbortSignal
 ): Promise<T> {
+    if (signal?.aborted) {
+        const err = createAbortError();
+        aiLogService.addLog({
+            action: actionName,
+            requestedModel,
+            actualModel: 'none',
+            fallbackOccurred: false,
+            fallbackPath: [],
+            latencyMs: 0,
+            keySource: currentActiveApiKey ? 'client-storage' : 'server-env',
+            status: 'cancelled',
+            environment: 'direct-client',
+            summary: 'Cancelled by user before execution'
+        });
+        throw err;
+    }
+
     const startTime = Date.now();
     const modelsToTry = buildSmartFallbackCascade(requestedModel, taskType);
     const fallbackPath: string[] = [];
@@ -68,9 +135,26 @@ async function runWithClientCascade<T>(
     const ai = getAi();
 
     for (const model of modelsToTry) {
+        if (signal?.aborted) {
+            const abortErr = createAbortError();
+            aiLogService.addLog({
+                action: actionName,
+                requestedModel,
+                actualModel: 'none',
+                fallbackOccurred: fallbackPath.length > 0,
+                fallbackPath,
+                latencyMs: Date.now() - startTime,
+                keySource: currentActiveApiKey ? 'client-storage' : 'server-env',
+                status: 'cancelled',
+                environment: 'direct-client',
+                summary: `Cancelled by user after ${Date.now() - startTime}ms`
+            });
+            throw abortErr;
+        }
+
         try {
             fallbackPath.push(model);
-            const result = await executor(ai, model);
+            const result = await withAbortSignal(executor(ai, model, signal), signal);
             const latencyMs = Date.now() - startTime;
             const fallbackOccurred = model !== requestedModel;
 
@@ -89,6 +173,22 @@ async function runWithClientCascade<T>(
 
             return result;
         } catch (err: any) {
+            if (signal?.aborted || isAbortError(err)) {
+                const latencyMs = Date.now() - startTime;
+                aiLogService.addLog({
+                    action: actionName,
+                    requestedModel,
+                    actualModel: 'none',
+                    fallbackOccurred: fallbackPath.length > 1,
+                    fallbackPath,
+                    latencyMs,
+                    keySource: currentActiveApiKey ? 'client-storage' : 'server-env',
+                    status: 'cancelled',
+                    environment: 'direct-client',
+                    summary: `Cancelled by user during ${model} (${latencyMs}ms)`
+                });
+                throw createAbortError();
+            }
             lastError = err;
             console.warn(`[Client Cascade] Model '${model}' failed: ${err.message || err}. Cascade advancing...`);
         }
@@ -118,9 +218,14 @@ async function runWithClientCascade<T>(
 async function executeTextTask(
     actionName: string,
     prompt: string,
-    requestedModel: ReasoningModelKey = 'gemini-3.6-flash',
-    systemInstruction?: string
+    requestedModel: ReasoningModelKey = 'gemini-3.8-flash',
+    systemInstruction?: string,
+    signal?: AbortSignal
 ): Promise<string> {
+    if (signal?.aborted) {
+        throw createAbortError();
+    }
+
     const useDirect = shouldUseDirectClientCalls();
 
     if (!useDirect) {
@@ -137,7 +242,8 @@ async function executeTextTask(
                     prompt,
                     model: requestedModel,
                     systemInstruction
-                })
+                }),
+                signal
             });
 
             const data = await res.json();
@@ -160,28 +266,51 @@ async function executeTextTask(
 
             return data.text || '';
         } catch (error: any) {
+            if (signal?.aborted || isAbortError(error)) {
+                const latencyMs = Date.now() - startTime;
+                aiLogService.addLog({
+                    action: actionName,
+                    requestedModel,
+                    actualModel: 'none',
+                    fallbackOccurred: false,
+                    fallbackPath: [requestedModel],
+                    latencyMs,
+                    keySource: currentActiveApiKey ? 'client-header' : 'server-env',
+                    status: 'cancelled',
+                    environment: 'ai-studio-proxy',
+                    summary: `Cancelled by user after ${latencyMs}ms`
+                });
+                throw createAbortError();
+            }
+
             console.warn(`[Proxy Attempt Failed] Switching to direct client fallback:`, error.message);
             // Fallback to direct client if proxy is unavailable
-            return runWithClientCascade(actionName, requestedModel, 'text', async (ai, model) => {
+            return runWithClientCascade(actionName, requestedModel, 'text', async (ai, model, abortSig) => {
+                const config: any = {};
+                if (systemInstruction) config.systemInstruction = systemInstruction;
+                if (abortSig) config.abortSignal = abortSig;
                 const response = await ai.models.generateContent({
                     model,
                     contents: prompt,
-                    config: systemInstruction ? { systemInstruction } : undefined
+                    config: Object.keys(config).length > 0 ? config : undefined
                 });
                 return response.text || '';
-            });
+            }, signal);
         }
     }
 
     // Direct Client Mode
-    return runWithClientCascade(actionName, requestedModel, 'text', async (ai, model) => {
+    return runWithClientCascade(actionName, requestedModel, 'text', async (ai, model, abortSig) => {
+        const config: any = {};
+        if (systemInstruction) config.systemInstruction = systemInstruction;
+        if (abortSig) config.abortSignal = abortSig;
         const response = await ai.models.generateContent({
             model,
             contents: prompt,
-            config: systemInstruction ? { systemInstruction } : undefined
+            config: Object.keys(config).length > 0 ? config : undefined
         });
         return response.text || '';
-    });
+    }, signal);
 }
 
 export const generateFromText = async (
@@ -189,8 +318,11 @@ export const generateFromText = async (
     count: 1 | 4,
     aspectRatio: AspectRatio,
     style: ImageStyleKey,
-    model: ImageModelKey
+    model: ImageModelKey,
+    signal?: AbortSignal
 ): Promise<string[]> => {
+    if (signal?.aborted) throw createAbortError();
+
     const fullPrompt = `${STYLE_PROMPT_PREFIXES[style]} ${prompt}`;
     const useDirect = shouldUseDirectClientCalls();
 
@@ -208,7 +340,8 @@ export const generateFromText = async (
                     model,
                     count,
                     aspectRatio
-                })
+                }),
+                signal
             });
 
             const data = await res.json();
@@ -231,11 +364,27 @@ export const generateFromText = async (
 
             return data.images || [];
         } catch (error: any) {
+            if (signal?.aborted || isAbortError(error)) {
+                const latencyMs = Date.now() - startTime;
+                aiLogService.addLog({
+                    action: 'generateFromText',
+                    requestedModel: model,
+                    actualModel: 'none',
+                    fallbackOccurred: false,
+                    fallbackPath: [model],
+                    latencyMs,
+                    keySource: currentActiveApiKey ? 'client-header' : 'server-env',
+                    status: 'cancelled',
+                    environment: 'ai-studio-proxy',
+                    summary: `Image generation cancelled by user after ${latencyMs}ms`
+                });
+                throw createAbortError();
+            }
             console.warn("[Proxy Image Fail] Falling back to direct client execution:", error);
         }
     }
 
-    return runWithClientCascade('generateFromText', model, 'image', async (ai, activeModel) => {
+    return runWithClientCascade('generateFromText', model, 'image', async (ai, activeModel, abortSig) => {
         if (activeModel.includes('imagen')) {
             const response = await ai.models.generateImages({
                 model: activeModel,
@@ -244,6 +393,7 @@ export const generateFromText = async (
                     numberOfImages: count,
                     aspectRatio,
                     outputMimeType: 'image/png',
+                    ...(abortSig ? { abortSignal: abortSig } : {})
                 },
             });
             return (response.generatedImages || []).map(img => `data:image/png;base64,${img.image.imageBytes}`);
@@ -252,6 +402,7 @@ export const generateFromText = async (
                 model: activeModel,
                 contents: { parts: [{ text: fullPrompt }] },
                 config: {
+                    ...(abortSig ? { abortSignal: abortSig } : {}),
                     imageConfig: {
                         aspectRatio: aspectRatio,
                     }
@@ -269,10 +420,16 @@ export const generateFromText = async (
             }
             return images;
         }
-    });
+    }, signal);
 };
 
-export const generateFromImageAndText = async (prompt: string, referenceImages: string[]): Promise<string[]> => {
+export const generateFromImageAndText = async (
+    prompt: string, 
+    referenceImages: string[],
+    signal?: AbortSignal
+): Promise<string[]> => {
+    if (signal?.aborted) throw createAbortError();
+
     const useDirect = shouldUseDirectClientCalls();
     const targetModel = 'gemini-3.1-flash-image';
 
@@ -289,7 +446,8 @@ export const generateFromImageAndText = async (prompt: string, referenceImages: 
                     prompt,
                     model: targetModel,
                     referenceImages
-                })
+                }),
+                signal
             });
 
             const data = await res.json();
@@ -311,11 +469,26 @@ export const generateFromImageAndText = async (prompt: string, referenceImages: 
 
             return data.images || [];
         } catch (e) {
+            if (signal?.aborted || isAbortError(e)) {
+                aiLogService.addLog({
+                    action: 'generateFromImageAndText',
+                    requestedModel: targetModel,
+                    actualModel: 'none',
+                    fallbackOccurred: false,
+                    fallbackPath: [targetModel],
+                    latencyMs: Date.now() - startTime,
+                    keySource: currentActiveApiKey ? 'client-header' : 'server-env',
+                    status: 'cancelled',
+                    environment: 'ai-studio-proxy',
+                    summary: 'Cancelled by user'
+                });
+                throw createAbortError();
+            }
             console.warn('[Proxy Ref Gen Fail] Fallback to direct client', e);
         }
     }
 
-    return runWithClientCascade('generateFromImageAndText', targetModel, 'image', async (ai, model) => {
+    return runWithClientCascade('generateFromImageAndText', targetModel, 'image', async (ai, model, abortSig) => {
         const parts: Part[] = [];
         for (const refImage of referenceImages) {
             const { mimeType, data } = parseDataUrl(refImage);
@@ -326,6 +499,7 @@ export const generateFromImageAndText = async (prompt: string, referenceImages: 
         const response = await ai.models.generateContent({
             model,
             contents: { parts },
+            config: abortSig ? { abortSignal: abortSig } : undefined
         });
 
         const images: string[] = [];
@@ -338,10 +512,16 @@ export const generateFromImageAndText = async (prompt: string, referenceImages: 
             throw new Error("Generation failed. No image returned.");
         }
         return images;
-    });
+    }, signal);
 };
 
-export const describeImage = async (imageSrc: string, model: ReasoningModelKey = 'gemini-3.6-flash'): Promise<string> => {
+export const describeImage = async (
+    imageSrc: string, 
+    model: ReasoningModelKey = 'gemini-3.8-flash',
+    signal?: AbortSignal
+): Promise<string> => {
+    if (signal?.aborted) throw createAbortError();
+
     const prompt = "Describe this image in detail. You must generate a single, complete, and highly optimized image generation prompt designed specifically for Google Gemini / Imagen models. Make it elegant, vivid, and beautifully composed. Do NOT offer multiple choices, options, lists, introductory text, conversational greetings, or any markdown code blocks. Output ONLY the raw final prompt text directly as a single option for image generation.";
     const useDirect = shouldUseDirectClientCalls();
 
@@ -358,7 +538,8 @@ export const describeImage = async (imageSrc: string, model: ReasoningModelKey =
                     imageSrc,
                     prompt,
                     model
-                })
+                }),
+                signal
             });
 
             const data = await res.json();
@@ -378,11 +559,26 @@ export const describeImage = async (imageSrc: string, model: ReasoningModelKey =
 
             return data.text || '';
         } catch (e) {
+            if (signal?.aborted || isAbortError(e)) {
+                aiLogService.addLog({
+                    action: 'describeImage',
+                    requestedModel: model,
+                    actualModel: 'none',
+                    fallbackOccurred: false,
+                    fallbackPath: [model],
+                    latencyMs: Date.now() - startTime,
+                    keySource: currentActiveApiKey ? 'client-header' : 'server-env',
+                    status: 'cancelled',
+                    environment: 'ai-studio-proxy',
+                    summary: 'Cancelled by user'
+                });
+                throw createAbortError();
+            }
             console.warn('[Proxy Describe Fail] Direct client fallback', e);
         }
     }
 
-    return runWithClientCascade('describeImage', model, 'text', async (ai, activeModel) => {
+    return runWithClientCascade('describeImage', model, 'text', async (ai, activeModel, abortSig) => {
         const { mimeType, data } = parseDataUrl(imageSrc);
         const response = await ai.models.generateContent({
             model: activeModel,
@@ -392,12 +588,20 @@ export const describeImage = async (imageSrc: string, model: ReasoningModelKey =
                     { text: prompt }
                 ]
             },
+            config: abortSig ? { abortSignal: abortSig } : undefined
         });
         return response.text || "";
-    });
+    }, signal);
 };
 
-export const suggestCaption = async (imageSrc: string, model: ReasoningModelKey = 'gemini-3.6-flash', maxLength: number = 60): Promise<string> => {
+export const suggestCaption = async (
+    imageSrc: string, 
+    model: ReasoningModelKey = 'gemini-3.8-flash', 
+    maxLength: number = 60,
+    signal?: AbortSignal
+): Promise<string> => {
+    if (signal?.aborted) throw createAbortError();
+
     const prompt = `Suggest an engaging caption for this image suitable for social media. Max ${maxLength} characters. Respond with only the caption text.`;
     const useDirect = shouldUseDirectClientCalls();
 
@@ -414,7 +618,8 @@ export const suggestCaption = async (imageSrc: string, model: ReasoningModelKey 
                     imageSrc,
                     prompt,
                     model
-                })
+                }),
+                signal
             });
 
             const data = await res.json();
@@ -434,11 +639,26 @@ export const suggestCaption = async (imageSrc: string, model: ReasoningModelKey 
 
             return (data.text || "").replace(/["']/g, "");
         } catch (e) {
+            if (signal?.aborted || isAbortError(e)) {
+                aiLogService.addLog({
+                    action: 'suggestCaption',
+                    requestedModel: model,
+                    actualModel: 'none',
+                    fallbackOccurred: false,
+                    fallbackPath: [model],
+                    latencyMs: Date.now() - startTime,
+                    keySource: currentActiveApiKey ? 'client-header' : 'server-env',
+                    status: 'cancelled',
+                    environment: 'ai-studio-proxy',
+                    summary: 'Cancelled by user'
+                });
+                throw createAbortError();
+            }
             console.warn('[Proxy Caption Fail] Direct client fallback', e);
         }
     }
 
-    return runWithClientCascade('suggestCaption', model, 'text', async (ai, activeModel) => {
+    return runWithClientCascade('suggestCaption', model, 'text', async (ai, activeModel, abortSig) => {
         const { mimeType, data } = parseDataUrl(imageSrc);
         const response = await ai.models.generateContent({
             model: activeModel,
@@ -448,26 +668,48 @@ export const suggestCaption = async (imageSrc: string, model: ReasoningModelKey 
                     { text: prompt }
                 ]
             },
+            config: abortSig ? { abortSignal: abortSig } : undefined
         });
         return (response.text || "").replace(/["']/g, "");
-    });
+    }, signal);
 };
 
-export const enhancePrompt = async (prompt: string, model: ReasoningModelKey = 'gemini-3.6-flash'): Promise<string> => {
+export const enhancePrompt = async (
+    prompt: string, 
+    model: ReasoningModelKey = 'gemini-3.8-flash',
+    signal?: AbortSignal
+): Promise<string> => {
     const systemPrompt = `You are an expert image prompt engineer for Gemini and Imagen models. Enhance the following draft prompt into a single, complete, ultra-vivid, beautifully detailed, and highly optimized prompt for Gemini to generate a spectacular image. Do NOT provide multiple options, menus, choices, suggestions, introductory text, explanations, or quotes/markdown. Return ONLY the final complete prompt text directly as a single result.\nDraft prompt: "${prompt}"`;
-    const result = await executeTextTask('enhancePrompt', systemPrompt, model);
+    const result = await executeTextTask('enhancePrompt', systemPrompt, model, undefined, signal);
     return result.replace(/["']/g, "").trim();
 };
 
-export const generateConcept = async (story: string, model: ReasoningModelKey = 'gemini-3.6-flash'): Promise<string> => {
+export const generateConcept = async (
+    story: string, 
+    model: ReasoningModelKey = 'gemini-3.8-flash',
+    signal?: AbortSignal
+): Promise<string> => {
     const prompt = `You are an expert prompt engineer. Convert the key scene of this story into a single, perfect, and most complete image generation prompt designed specifically for Google Gemini / Imagen models. Focus on aesthetic details, lighting, and composition. Do NOT provide lists, options, choices, suggestions, or introductory commentary. Output ONLY the raw final prompt text directly as a single option.\nStory: "${story}"`;
-    return executeTextTask('generateConcept', prompt, model);
+    return executeTextTask('generateConcept', prompt, model, undefined, signal);
 };
 
-export const expandImage = (imageSrc: string, targetAspectRatio: AspectRatio): Promise<string[]> => {
+export const expandImage = (
+    imageSrc: string, 
+    targetAspectRatio: AspectRatio,
+    signal?: AbortSignal
+): Promise<string[]> => {
+    if (signal?.aborted) return Promise.reject(createAbortError());
+
     return new Promise((resolve, reject) => {
+        const onAbort = () => reject(createAbortError());
+        signal?.addEventListener('abort', onAbort, { once: true });
+
         const img = new Image();
         img.onload = async () => {
+            if (signal?.aborted) {
+                signal.removeEventListener('abort', onAbort);
+                return reject(createAbortError());
+            }
             const originalWidth = img.width;
             const originalHeight = img.height;
             const originalRatio = originalWidth / originalHeight;
@@ -488,19 +730,27 @@ export const expandImage = (imageSrc: string, targetAspectRatio: AspectRatio): P
                 yOffset = (canvas.height - originalHeight) / 2;
             }
             const ctx = canvas.getContext('2d');
-            if (!ctx) return reject(new Error('Could not get canvas context'));
+            if (!ctx) {
+                signal?.removeEventListener('abort', onAbort);
+                return reject(new Error('Could not get canvas context'));
+            }
             ctx.drawImage(img, xOffset, yOffset, originalWidth, originalHeight);
             const compositeImageBase64 = canvas.toDataURL('image/png');
             const prompt = `Expand the scene seamlessly to ${targetAspectRatio}. Match original style.`;
             
             try {
-                const images = await generateFromImageAndText(prompt, [compositeImageBase64]);
+                const images = await generateFromImageAndText(prompt, [compositeImageBase64], signal);
+                signal?.removeEventListener('abort', onAbort);
                 resolve(images);
             } catch (error) {
+                signal?.removeEventListener('abort', onAbort);
                 reject(error);
             }
         };
-        img.onerror = () => reject(new Error('Failed to load image.'));
+        img.onerror = () => {
+            signal?.removeEventListener('abort', onAbort);
+            reject(new Error('Failed to load image.'));
+        };
         img.src = imageSrc;
     });
 };
@@ -509,7 +759,8 @@ export const generateNextSentence = async (
     story: string,
     language: StoryLanguageKey,
     style: StoryStyleKey,
-    model: ReasoningModelKey = 'gemini-3.6-flash'
+    model: ReasoningModelKey = 'gemini-3.8-flash',
+    signal?: AbortSignal
 ): Promise<string> => {
     const langMap: Record<StoryLanguageKey, string> = {
         thai: 'Thai',
@@ -517,35 +768,48 @@ export const generateNextSentence = async (
         contextual: 'contextual',
     };
     const prompt = `Continue this story with ONE sentence. Lang: ${langMap[language]}. Style: ${style}.\nStory: ${story}`;
-    const result = await executeTextTask('generateNextSentence', prompt, model);
+    const result = await executeTextTask('generateNextSentence', prompt, model, undefined, signal);
     return result.trim();
 };
 
 export const generateStoryCaption = async (
     story: string, 
-    model: ReasoningModelKey = 'gemini-3.6-flash', 
+    model: ReasoningModelKey = 'gemini-3.8-flash', 
     language: 'English' | 'Thai' = 'English', 
-    maxLength: number = 60
+    maxLength: number = 60,
+    signal?: AbortSignal
 ): Promise<string> => {
     const lang = language === 'Thai' ? 'Thai' : 'English';
     const prompt = `Create a catchy caption for this story in ${lang}. Max ${maxLength} characters. Respond with only the caption text.\nStory: ${story}`;
-    const result = await executeTextTask('generateStoryCaption', prompt, model);
+    const result = await executeTextTask('generateStoryCaption', prompt, model, undefined, signal);
     return result.trim();
 };
 
-export const polishStory = async (story: string, model: ReasoningModelKey = 'gemini-3.6-flash'): Promise<string> => {
+export const polishStory = async (
+    story: string, 
+    model: ReasoningModelKey = 'gemini-3.8-flash',
+    signal?: AbortSignal
+): Promise<string> => {
     const prompt = `Rewrite this story elegantly. Do not change plot.\nStory: ${story}`;
-    const result = await executeTextTask('polishStory', prompt, model);
+    const result = await executeTextTask('polishStory', prompt, model, undefined, signal);
     return result.trim();
 };
 
-export const translateStory = async (story: string, targetLanguage: 'Thai' | 'English', model: ReasoningModelKey = 'gemini-3.6-flash'): Promise<string> => {
+export const translateStory = async (
+    story: string, 
+    targetLanguage: 'Thai' | 'English', 
+    model: ReasoningModelKey = 'gemini-3.8-flash',
+    signal?: AbortSignal
+): Promise<string> => {
     const prompt = `Translate this into ${targetLanguage}:\n${story}`;
-    const result = await executeTextTask('translateStory', prompt, model);
+    const result = await executeTextTask('translateStory', prompt, model, undefined, signal);
     return result.trim();
 };
 
-export const generateRandomDharma = async (model: ReasoningModelKey = 'gemini-3.6-flash'): Promise<string> => {
+export const generateRandomDharma = async (
+    model: ReasoningModelKey = 'gemini-3.8-flash',
+    signal?: AbortSignal
+): Promise<string> => {
     const prompt = `คุณคือผู้เชี่ยวชาญในพระไตรปิฎก มีความรู้ความเข้าใจในพระพุทธศาสนาอย่างลึกซึ้ง โปรดสุ่มเลือกคำสอน ธรรมบทสั้นๆ หรือชาดกที่น่าสนใจและมีประโยชน์อย่างมากในการดำเนินชีวิตจากพระไตรปิฎกมา 1 เรื่อง 
 
 ให้อธิบายหลักธรรมคำสอนหรือสรุปเรื่องราวนั้นให้ออกมางดงาม ซาบซึ้ง เข้าใจง่าย และมีพลัง โดยเขียนเป็นข้อความภาษาไทยความยาวประมาณ 2-4 ประโยค 
@@ -554,11 +818,14 @@ export const generateRandomDharma = async (model: ReasoningModelKey = 'gemini-3.
 - ตอบเฉพาะข้อความเนื้อหาธรรมะ/คำสอนที่สุ่มได้นั้นโดยตรงทันที 
 - ไม่ต้องมีคำเกริ่นนำ (เช่น "นี่คือคำสอน..." หรือ "คำสอนที่สุ่มได้คือ...")
 - ไม่ต้องมีสัญลักษณ์พิเศษ, markdown backticks, หัวข้อ หรือคำอธิบายเพิ่มเติมใดๆ นอกเหนือจากตัวเนื้อหาธรรมะที่งดงามนั้น`;
-    const result = await executeTextTask('generateRandomDharma', prompt, model);
+    const result = await executeTextTask('generateRandomDharma', prompt, model, undefined, signal);
     return result.trim();
 };
 
-export const generateRandomNews = async (model: ReasoningModelKey = 'gemini-3.6-flash'): Promise<string> => {
+export const generateRandomNews = async (
+    model: ReasoningModelKey = 'gemini-3.8-flash',
+    signal?: AbortSignal
+): Promise<string> => {
     const prompt = `คุณคือผู้รอบรู้ในข่าวสารและสถานการณ์ปัจจุบันทั้งในประเทศไทยและรอบโลก มีความเข้าอกเข้าใจในประเด็นที่คนไทยกำลังให้ความสนใจ มีอารมณ์ร่วม หรือได้รับผลกระทบในชีวิตประจำวันอย่างแท้จริง โปรดสุ่มเลือกหรือจำลองประเด็นข่าวดังที่เป็นกระแสร้อนแรงในปัจจุบันมา 1 เรื่อง 
 
 โดยเน้นข่าวทั่วไปที่ส่งผลกระทบต่อชีวิตความเป็นอยู่ ปากท้อง เศรษฐกิจ สังคม สิ่งแวดล้อม หรือข่าวเด่นที่กระทบต่อความรู้สึกของผู้คนในสังคมไทย (เช่น สถานการณ์ค่าครองชีพ, ข่าวเตือนภัยสังคม, การเปลี่ยนแปลงของสภาพภูมิอากาศที่กระทบผู้คน, นวัตกรรมความปลอดภัย, หรือข่าวประเด็นสังคมที่ชวนขบคิดและสร้างแรงกระเพื่อมทางอารมณ์)
@@ -569,13 +836,18 @@ export const generateRandomNews = async (model: ReasoningModelKey = 'gemini-3.6-
 - ตอบเฉพาะส่วนเนื้อข่าวสรุปโดยตรงทันที
 - ไม่ต้องมีคำเกริ่นนำ (เช่น "นี่คือข่าวที่สุ่มได้..." หรือ "รายงานข่าวด่วนวันนี้...")
 - ไม่ต้องมีเครื่องหมายคำพูดพิเศษ, markdown backticks, หรือสัญลักษณ์ประดับเพิ่มเติมใดๆ ทั้งสิ้น`;
-    const result = await executeTextTask('generateRandomNews', prompt, model);
+    const result = await executeTextTask('generateRandomNews', prompt, model, undefined, signal);
     return result.trim();
 };
 
-export const generateDesignFromStory = async (story: string, styleName: string, model: ReasoningModelKey = 'gemini-3.6-flash'): Promise<string> => {
+export const generateDesignFromStory = async (
+    story: string, 
+    styleName: string, 
+    model: ReasoningModelKey = 'gemini-3.8-flash',
+    signal?: AbortSignal
+): Promise<string> => {
     const prompt = `You are an expert prompt engineer. Create a single, perfect, and complete text-to-image prompt based on this story in ${styleName} style, optimized specifically for image generation with Google Gemini / Imagen. Do NOT offer choices, options, intros, explanation, or markdown backticks/blocks. Output exactly one highly optimized option directly.\nStory: ${story}`;
-    const result = await executeTextTask('generateDesignFromStory', prompt, model);
+    const result = await executeTextTask('generateDesignFromStory', prompt, model, undefined, signal);
     return result.trim();
 };
 

@@ -13,27 +13,36 @@ interface ImageCardProps {
     onCaption: (src: string, index: number) => void;
     onRemoveText: (src: string, index: number) => void;
     onExpand: (src: string, index: number, ratio: AspectRatio) => void;
+    onStopProcessing?: () => void;
 }
 
 const ActionButton: React.FC<{
     onClick: () => void;
+    onStop?: () => void;
     disabled?: boolean;
     isLoading?: boolean;
     children: React.ReactNode;
     title: string;
-}> = ({ onClick, disabled, isLoading, children, title }) => (
+}> = ({ onClick, onStop, disabled, isLoading, children, title }) => (
     <button
         type="button"
-        onClick={onClick}
-        disabled={disabled || isLoading}
-        title={title}
-        className="flex-1 flex justify-center items-center p-2 bg-gray-700/50 hover:bg-gray-600/80 disabled:opacity-50 disabled:cursor-not-allowed rounded-md transition-colors text-gray-300 hover:text-white"
+        onClick={isLoading && onStop ? onStop : onClick}
+        disabled={isLoading ? !onStop : disabled}
+        title={isLoading && onStop ? 'คลิกเพื่อหยุดการประมวลผล' : title}
+        className={`flex-1 flex justify-center items-center gap-1 p-2 bg-gray-700/50 hover:bg-gray-600/80 disabled:opacity-50 disabled:cursor-not-allowed rounded-md transition-colors text-gray-300 hover:text-white cursor-pointer ${
+            isLoading && onStop ? '!bg-red-600/90 hover:!bg-red-500 !text-white' : ''
+        }`}
     >
-        {isLoading ? <Spinner /> : children}
+        {isLoading ? (
+            <>
+                <Spinner />
+                {onStop && <span className="text-[10px] font-bold">หยุด</span>}
+            </>
+        ) : children}
     </button>
 );
 
-const ImageCard: React.FC<ImageCardProps> = ({ src, index, aspectRatio, processingAction, onEdit, onDescribe, onCaption, onRemoveText, onExpand }) => {
+const ImageCard: React.FC<ImageCardProps> = ({ src, index, aspectRatio, processingAction, onEdit, onDescribe, onCaption, onRemoveText, onExpand, onStopProcessing }) => {
     const [isSaveMenuOpen, setIsSaveMenuOpen] = useState(false);
     const [showExpandMenu, setShowExpandMenu] = useState(false);
     const expandMenuRef = useRef<HTMLDivElement>(null);
@@ -99,7 +108,7 @@ const ImageCard: React.FC<ImageCardProps> = ({ src, index, aspectRatio, processi
                                 <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/>
                             </svg>
                         </ActionButton>
-                        <ActionButton onClick={() => onDescribe(src, index)} isLoading={processingAction === `describe-${index}`} title="Describe Image (Generate Prompt)">
+                        <ActionButton onClick={() => onDescribe(src, index)} onStop={onStopProcessing} isLoading={processingAction === `describe-${index}`} title="Describe Image (Generate Prompt)">
                             <svg 
                                 xmlns="http://www.w3.org/2000/svg" 
                                 className="h-5 w-5" 
@@ -114,7 +123,7 @@ const ImageCard: React.FC<ImageCardProps> = ({ src, index, aspectRatio, processi
                                 <circle cx="12" cy="12" r="3"/>
                             </svg>
                         </ActionButton>
-                        <ActionButton onClick={() => onCaption(src, index)} isLoading={processingAction === `caption-${index}`} title="Add Caption">
+                        <ActionButton onClick={() => onCaption(src, index)} onStop={onStopProcessing} isLoading={processingAction === `caption-${index}`} title="Add Caption">
                             <svg 
                                 xmlns="http://www.w3.org/2000/svg" 
                                 className="h-5 w-5" 
@@ -129,7 +138,7 @@ const ImageCard: React.FC<ImageCardProps> = ({ src, index, aspectRatio, processi
                                 <path d="m15 5 4 4"/>
                             </svg>
                         </ActionButton>
-                        <ActionButton onClick={() => onRemoveText(src, index)} isLoading={processingAction === `remove-text-${index}`} title="Remove Text/Logos">
+                        <ActionButton onClick={() => onRemoveText(src, index)} onStop={onStopProcessing} isLoading={processingAction === `remove-text-${index}`} title="Remove Text/Logos">
                             <svg 
                                 xmlns="http://www.w3.org/2000/svg" 
                                 className="h-5 w-5" 
@@ -149,6 +158,7 @@ const ImageCard: React.FC<ImageCardProps> = ({ src, index, aspectRatio, processi
                             <div className="relative flex-1" ref={expandMenuRef}>
                                 <ActionButton
                                     onClick={() => setShowExpandMenu(prev => !prev)}
+                                    onStop={onStopProcessing}
                                     isLoading={processingAction === `expand-${index}`}
                                     title="Expand Image"
                                 >

@@ -1,7 +1,7 @@
-
 import React, { useState, useRef, useEffect } from 'react';
 import Spinner from './Spinner';
 import { ASPECT_RATIOS, AspectRatio } from '../constants';
+import { Square } from 'lucide-react';
 
 interface PromptActionsProps {
     prompt: string;
@@ -14,25 +14,36 @@ interface PromptActionsProps {
     onExpand: (ratio: AspectRatio) => void;
     onEnhance: () => void;
     onConcept: () => void;
+    onStop?: () => void;
     loadingAction: string | null;
 }
 
 const ActionButton: React.FC<{
     onClick: () => void;
+    onStop?: () => void;
     disabled?: boolean;
     isLoading?: boolean;
     children: React.ReactNode;
     title: string;
     className?: string;
-}> = ({ onClick, disabled, isLoading, children, title, className = '' }) => (
+}> = ({ onClick, onStop, disabled, isLoading, children, title, className = '' }) => (
     <button
         type="button"
-        onClick={onClick}
-        disabled={disabled || isLoading}
-        title={title}
-        className={`flex items-center justify-center gap-2 px-3 py-2 bg-gray-700 hover:bg-gray-600 disabled:bg-gray-700/50 disabled:cursor-not-allowed disabled:text-gray-500 text-sm text-gray-300 hover:text-white rounded-md transition-all ${className}`}
+        onClick={isLoading && onStop ? onStop : onClick}
+        disabled={isLoading ? !onStop : disabled}
+        title={isLoading && onStop ? 'คลิกเพื่อหยุดการประมวลผล' : title}
+        className={`flex items-center justify-center gap-2 px-3 py-2 bg-gray-700 hover:bg-gray-600 disabled:bg-gray-700/50 disabled:cursor-not-allowed disabled:text-gray-500 text-sm text-gray-300 hover:text-white rounded-md transition-all cursor-pointer ${
+            isLoading && onStop ? '!bg-red-600 hover:!bg-red-500 !text-white ring-2 ring-red-400/60' : ''
+        } ${className}`}
     >
-        {isLoading ? <Spinner /> : children}
+        {isLoading ? (
+            <>
+                <Spinner />
+                {onStop && <span className="font-bold text-xs">หยุด</span>}
+            </>
+        ) : (
+            children
+        )}
     </button>
 );
 
@@ -48,6 +59,7 @@ const PromptActions: React.FC<PromptActionsProps> = ({
     onExpand,
     onEnhance,
     onConcept,
+    onStop,
     loadingAction,
 }) => {
     const [showExpandMenu, setShowExpandMenu] = useState(false);
@@ -76,6 +88,8 @@ const PromptActions: React.FC<PromptActionsProps> = ({
         window.open(url, '_blank');
     };
 
+    const isBusy = Boolean(loadingAction);
+
     return (
         <div className="mb-4 flex flex-wrap gap-2 justify-center">
             <ActionButton
@@ -98,7 +112,7 @@ const PromptActions: React.FC<PromptActionsProps> = ({
             </ActionButton>
             <ActionButton
                 onClick={onClear}
-                disabled={!prompt}
+                disabled={!prompt || isBusy}
                 title="Clear prompt"
             >
                 <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
@@ -106,7 +120,8 @@ const PromptActions: React.FC<PromptActionsProps> = ({
             </ActionButton>
             <ActionButton
                 onClick={onDescribe}
-                disabled={!hasReferenceImage}
+                onStop={onStop}
+                disabled={!hasReferenceImage || isBusy}
                 isLoading={loadingAction === 'describe-ref-1'}
                 title="Describe ref-1 to generate a prompt"
             >
@@ -115,7 +130,8 @@ const PromptActions: React.FC<PromptActionsProps> = ({
             </ActionButton>
              <ActionButton
                 onClick={onCaption}
-                disabled={!hasReferenceImage}
+                onStop={onStop}
+                disabled={!hasReferenceImage || isBusy}
                 isLoading={loadingAction === 'caption-ref-1'}
                 title="Suggest a caption for ref-1 and create a prompt"
             >
@@ -124,7 +140,8 @@ const PromptActions: React.FC<PromptActionsProps> = ({
             </ActionButton>
             <ActionButton
                 onClick={onRemoveText}
-                disabled={!hasReferenceImage}
+                onStop={onStop}
+                disabled={!hasReferenceImage || isBusy}
                 isLoading={loadingAction === 'remove-text-ref-1'}
                 title="Remove text from ref-1 and generate"
             >
@@ -134,7 +151,8 @@ const PromptActions: React.FC<PromptActionsProps> = ({
             <div className="relative" ref={expandMenuRef}>
                  <ActionButton
                     onClick={() => setShowExpandMenu(prev => !prev)}
-                    disabled={!hasReferenceImage}
+                    onStop={onStop}
+                    disabled={!hasReferenceImage || isBusy}
                     isLoading={loadingAction === 'expand-ref-1'}
                     title="Expand ref-1 to a new aspect ratio"
                 >
@@ -160,7 +178,8 @@ const PromptActions: React.FC<PromptActionsProps> = ({
             </div>
              <ActionButton
                 onClick={onEnhance}
-                disabled={!prompt}
+                onStop={onStop}
+                disabled={!prompt || isBusy}
                 isLoading={loadingAction === 'enhance'}
                 title="Enhance the current prompt with more detail"
             >
@@ -169,13 +188,26 @@ const PromptActions: React.FC<PromptActionsProps> = ({
             </ActionButton>
              <ActionButton
                 onClick={onConcept}
-                disabled={!prompt}
+                onStop={onStop}
+                disabled={!prompt || isBusy}
                 isLoading={loadingAction === 'concept'}
                 title="Generate an image concept from your story"
             >
                 <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5"/><path d="M9 18h6"/><path d="M10 22h4"/></svg>
                 Concept
             </ActionButton>
+
+            {isBusy && onStop && (
+                <button
+                    type="button"
+                    onClick={onStop}
+                    className="flex items-center justify-center gap-1.5 px-3 py-2 bg-red-600 hover:bg-red-500 text-white text-xs font-bold rounded-md shadow-md transition-all active:scale-95 cursor-pointer"
+                    title="หยุดการประมวลผลที่กำลังทำงาน"
+                >
+                    <Square className="w-3.5 h-3.5 fill-current" />
+                    <span>หยุด (Stop)</span>
+                </button>
+            )}
 
             {/* External Tool Buttons */}
             <ActionButton

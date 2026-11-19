@@ -1,10 +1,18 @@
-
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { STORY_LANGUAGES, STORY_STYLES, IMAGE_STYLES, REASONING_MODELS, StoryLanguageKey, StoryStyleKey, ImageStyleKey, ReasoningModelKey } from '../constants';
-import { generateNextSentence, generateStoryCaption, polishStory, translateStory, generateDesignFromStory, generateRandomDharma, generateRandomNews } from '../services/geminiService';
+import { 
+    generateNextSentence, 
+    generateStoryCaption, 
+    polishStory, 
+    translateStory, 
+    generateDesignFromStory, 
+    generateRandomDharma, 
+    generateRandomNews,
+    isAbortError
+} from '../services/geminiService';
 import Spinner from '../components/Spinner';
 import { DetailedErrorPopup } from './DetailedErrorPopup';
-import { AlertTriangle } from 'lucide-react';
+import { AlertTriangle, Square } from 'lucide-react';
 import { AIModelOption } from '../services/centralModelService';
 import StoryFileControls from './StoryFileControls';
 
@@ -19,22 +27,44 @@ interface StoryWriterProps {
     onMaxCaptionLengthChange: (length: number) => void;
 }
 
+const ACTION_LABELS: Record<string, string> = {
+    'idea': 'Idea (ต่อเนื้อเรื่อง)',
+    'caption': 'Custom Caption',
+    'caption-thai': 'Thai Caption',
+    'new-caption-thai': 'New Thai Caption',
+    'polish': 'Polish',
+    'translate-thai': 'Translate to Thai',
+    'translate-english': 'Translate to English',
+    'random-dharma': 'สุ่มธรรมะ',
+    'random-news': 'สุ่มข่าว'
+};
+
 const ActionButton: React.FC<{
     onClick: () => void;
+    onStop?: () => void;
     disabled?: boolean;
     isLoading?: boolean;
     children: React.ReactNode;
     title: string;
     className?: string;
-}> = ({ onClick, disabled, isLoading, children, title, className = '' }) => (
+}> = ({ onClick, onStop, disabled, isLoading, children, title, className = '' }) => (
     <button
         type="button"
-        onClick={onClick}
-        disabled={disabled || isLoading}
-        title={title}
-        className={`flex items-center justify-center gap-2 px-3 py-2 bg-gray-700 hover:bg-gray-600 disabled:bg-gray-700/50 disabled:cursor-not-allowed disabled:text-gray-500 text-sm text-gray-300 hover:text-white rounded-md transition-all cursor-pointer ${className}`}
+        onClick={isLoading && onStop ? onStop : onClick}
+        disabled={isLoading ? !onStop : disabled}
+        title={isLoading && onStop ? 'คลิกเพื่อหยุดการประมวลผลทันที' : title}
+        className={`flex items-center justify-center gap-2 px-3 py-2 bg-gray-700 hover:bg-gray-600 disabled:bg-gray-700/50 disabled:cursor-not-allowed disabled:text-gray-500 text-sm text-gray-300 hover:text-white rounded-md transition-all cursor-pointer ${
+            isLoading && onStop ? '!bg-red-600 hover:!bg-red-500 !text-white ring-2 ring-red-400/60' : ''
+        } ${className}`}
     >
-        {isLoading ? <Spinner /> : children}
+        {isLoading ? (
+            <>
+                <Spinner />
+                {onStop && <span className="font-bold text-xs">หยุด</span>}
+            </>
+        ) : (
+            children
+        )}
     </button>
 );
 
@@ -54,10 +84,13 @@ const StoryWriter: React.FC<StoryWriterProps> = ({
     const [style, setStyle] = useState<StoryStyleKey>('unspecified');
     const [loadingAction, setLoadingAction] = useState<string | null>(null);
     const [error, setError] = useState<string | null>(null);
+    const [cancelNotice, setCancelNotice] = useState<string | null>(null);
     const [isErrorPopupOpen, setIsErrorPopupOpen] = useState(false);
     const [copied, setCopied] = useState(false);
 
     const textareaRef = useRef<HTMLTextAreaElement>(null);
+    const abortControllerRef = useRef<AbortController | null>(null);
+    const cancelNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
     useEffect(() => {
         if (error) {
@@ -65,31 +98,85 @@ const StoryWriter: React.FC<StoryWriterProps> = ({
         }
     }, [error]);
 
+    useEffect(() => {
+        return () => {
+            abortControllerRef.current?.abort();
+            if (cancelNoticeTimerRef.current) {
+                clearTimeout(cancelNoticeTimerRef.current);
+            }
+        };
+    }, []);
+
+    const showCancelNotice = useCallback((actionKey?: string | null) => {
+        if (cancelNoticeTimerRef.current) {
+            clearTimeout(cancelNoticeTimerRef.current);
+        }
+        const label = actionKey ? (ACTION_LABELS[actionKey] || actionKey) : 'งาน';
+        setCancelNotice(`หยุด ${label} เรียบร้อยแล้ว — สามารถเลือกเปลี่ยน Model แล้วกดลองใหม่ได้ทันที`);
+        cancelNoticeTimerRef.current = setTimeout(() => {
+            setCancelNotice(null);
+        }, 5000);
+    }, []);
+
+    const startAction = useCallback((actionKey: string): AbortSignal => {
+        if (abortControllerRef.current) {
+            abortControllerRef.current.abort();
+        }
+        const controller = new AbortController();
+        abortControllerRef.current = controller;
+        setLoadingAction(actionKey);
+        setError(null);
+        setCancelNotice(null);
+        return controller.signal;
+    }, []);
+
+    const handleStop = useCallback(() => {
+        const currentAction = loadingAction;
+        if (abortControllerRef.current) {
+            abortControllerRef.current.abort();
+            abortControllerRef.current = null;
+        }
+        setLoadingAction(null);
+        showCancelNotice(currentAction);
+    }, [loadingAction, showCancelNotice]);
+
     const handleClear = () => setStory('');
 
     const handleRandomDharmaClick = async () => {
-        setLoadingAction('random-dharma');
-        setError(null);
+        const signal = startAction('random-dharma');
         try {
-            const dharmaText = await generateRandomDharma(selectedReasoningModel);
-            setStory(dharmaText);
+            const dharmaText = await generateRandomDharma(selectedReasoningModel, signal);
+            if (!signal.aborted) {
+                setStory(dharmaText);
+            }
         } catch (err) {
-            setError((err as Error).message);
+            if (!isAbortError(err)) {
+                setError((err as Error).message);
+            }
         } finally {
-            setLoadingAction(null);
+            if (abortControllerRef.current?.signal === signal) {
+                abortControllerRef.current = null;
+                setLoadingAction(null);
+            }
         }
     };
 
     const handleRandomNewsClick = async () => {
-        setLoadingAction('random-news');
-        setError(null);
+        const signal = startAction('random-news');
         try {
-            const newsText = await generateRandomNews(selectedReasoningModel);
-            setStory(newsText);
+            const newsText = await generateRandomNews(selectedReasoningModel, signal);
+            if (!signal.aborted) {
+                setStory(newsText);
+            }
         } catch (err) {
-            setError((err as Error).message);
+            if (!isAbortError(err)) {
+                setError((err as Error).message);
+            }
         } finally {
-            setLoadingAction(null);
+            if (abortControllerRef.current?.signal === signal) {
+                abortControllerRef.current = null;
+                setLoadingAction(null);
+            }
         }
     };
 
@@ -102,19 +189,25 @@ const StoryWriter: React.FC<StoryWriterProps> = ({
     const handlePost = () => onPostToPrompt(story);
     
     const handleIdea = async () => {
-        setLoadingAction('idea');
-        setError(null);
+        const signal = startAction('idea');
         try {
-            const nextSentence = await generateNextSentence(story, language, style, selectedReasoningModel);
-            if (style === 'thai_poem') {
-                setStory(prev => (prev.trim() ? prev.trim() + '\n' + nextSentence : nextSentence));
-            } else {
-                setStory(prev => (prev.trim() ? prev.trim() + ' ' + nextSentence : nextSentence));
+            const nextSentence = await generateNextSentence(story, language, style, selectedReasoningModel, signal);
+            if (!signal.aborted) {
+                if (style === 'thai_poem') {
+                    setStory(prev => (prev.trim() ? prev.trim() + '\n' + nextSentence : nextSentence));
+                } else {
+                    setStory(prev => (prev.trim() ? prev.trim() + ' ' + nextSentence : nextSentence));
+                }
             }
         } catch (err) {
-            setError((err as Error).message);
+            if (!isAbortError(err)) {
+                setError((err as Error).message);
+            }
         } finally {
-            setLoadingAction(null);
+            if (abortControllerRef.current?.signal === signal) {
+                abortControllerRef.current = null;
+                setLoadingAction(null);
+            }
         }
     };
     
@@ -123,16 +216,22 @@ const StoryWriter: React.FC<StoryWriterProps> = ({
             setError("Story is empty. Cannot create a caption.");
             return;
         }
-        setLoadingAction('caption');
-        setError(null);
+        const signal = startAction('caption');
         try {
-            const caption = await generateStoryCaption(story, selectedReasoningModel, 'English', maxCaptionLength);
-            const fullPrompt = `Recreate the image in [ref-1], but add the following text as a caption: "${caption}". The text should be elegantly placed in a suitable position, using a beautiful font with a color that is easily readable against the background. Do not obscure important details like faces or key subjects. The text should be clear and readable on a mobile screen. Use the exact text provided without translation.`;
-            onPostToPrompt(fullPrompt);
+            const caption = await generateStoryCaption(story, selectedReasoningModel, 'English', maxCaptionLength, signal);
+            if (!signal.aborted) {
+                const fullPrompt = `Recreate the image in [ref-1], but add the following text as a caption: "${caption}". The text should be elegantly placed in a suitable position, using a beautiful font with a color that is easily readable against the background. Do not obscure important details like faces or key subjects. The text should be clear and readable on a mobile screen. Use the exact text provided without translation.`;
+                onPostToPrompt(fullPrompt);
+            }
         } catch (err) {
-            setError((err as Error).message);
+            if (!isAbortError(err)) {
+                setError((err as Error).message);
+            }
         } finally {
-            setLoadingAction(null);
+            if (abortControllerRef.current?.signal === signal) {
+                abortControllerRef.current = null;
+                setLoadingAction(null);
+            }
         }
     };
 
@@ -141,16 +240,22 @@ const StoryWriter: React.FC<StoryWriterProps> = ({
             setError("Story is empty. Cannot create a caption.");
             return;
         }
-        setLoadingAction('caption-thai');
-        setError(null);
+        const signal = startAction('caption-thai');
         try {
-            const caption = await generateStoryCaption(story, selectedReasoningModel, 'Thai', maxCaptionLength);
-            const fullPrompt = `Recreate the image in [ref-1], but add the following Thai text as a caption: "${caption}". The Thai text should be elegantly placed in a suitable position, using a beautiful font with a color that is easily readable against the background. Do not obscure important details like faces or key subjects. The Thai text MUST be rendered exactly as written in Thai characters, without any translation to English.`;
-            onPostToPrompt(fullPrompt);
+            const caption = await generateStoryCaption(story, selectedReasoningModel, 'Thai', maxCaptionLength, signal);
+            if (!signal.aborted) {
+                const fullPrompt = `Recreate the image in [ref-1], but add the following Thai text as a caption: "${caption}". The Thai text should be elegantly placed in a suitable position, using a beautiful font with a color that is easily readable against the background. Do not obscure important details like faces or key subjects. The Thai text MUST be rendered exactly as written in Thai characters, without any translation to English.`;
+                onPostToPrompt(fullPrompt);
+            }
         } catch (err) {
-            setError((err as Error).message);
+            if (!isAbortError(err)) {
+                setError((err as Error).message);
+            }
         } finally {
-            setLoadingAction(null);
+            if (abortControllerRef.current?.signal === signal) {
+                abortControllerRef.current = null;
+                setLoadingAction(null);
+            }
         }
     };
 
@@ -159,22 +264,28 @@ const StoryWriter: React.FC<StoryWriterProps> = ({
             setError("Story is empty. Cannot create a caption.");
             return;
         }
-        setLoadingAction('new-caption-thai');
-        setError(null);
+        const signal = startAction('new-caption-thai');
         try {
             const styleName = IMAGE_STYLES.find(s => s.key === selectedStyle)?.name || 'Photorealistic';
             
             const [caption, designPrompt] = await Promise.all([
-                generateStoryCaption(story, selectedReasoningModel, 'Thai', maxCaptionLength),
-                generateDesignFromStory(story, styleName, selectedReasoningModel)
+                generateStoryCaption(story, selectedReasoningModel, 'Thai', maxCaptionLength, signal),
+                generateDesignFromStory(story, styleName, selectedReasoningModel, signal)
             ]);
             
-            const fullPrompt = `${designPrompt} Thai text in the image: "${caption}". The Thai text should be elegantly placed in a suitable position, using a beautiful font with a color that is easily readable against the background. Do not obscure important details like faces or key subjects. The Thai text MUST be rendered exactly as written in Thai characters, without any translation to English.`;
-            onPostToPrompt(fullPrompt);
+            if (!signal.aborted) {
+                const fullPrompt = `${designPrompt} Thai text in the image: "${caption}". The Thai text should be elegantly placed in a suitable position, using a beautiful font with a color that is easily readable against the background. Do not obscure important details like faces or key subjects. The Thai text MUST be rendered exactly as written in Thai characters, without any translation to English.`;
+                onPostToPrompt(fullPrompt);
+            }
         } catch (err) {
-            setError((err as Error).message);
+            if (!isAbortError(err)) {
+                setError((err as Error).message);
+            }
         } finally {
-            setLoadingAction(null);
+            if (abortControllerRef.current?.signal === signal) {
+                abortControllerRef.current = null;
+                setLoadingAction(null);
+            }
         }
     };
     
@@ -183,15 +294,21 @@ const StoryWriter: React.FC<StoryWriterProps> = ({
             setError("Story is empty. Nothing to polish.");
             return;
         }
-        setLoadingAction('polish');
-        setError(null);
+        const signal = startAction('polish');
         try {
-            const polishedStory = await polishStory(story, selectedReasoningModel);
-            onPostToPrompt(polishedStory);
+            const polishedStory = await polishStory(story, selectedReasoningModel, signal);
+            if (!signal.aborted) {
+                onPostToPrompt(polishedStory);
+            }
         } catch (err) {
-            setError((err as Error).message);
+            if (!isAbortError(err)) {
+                setError((err as Error).message);
+            }
         } finally {
-            setLoadingAction(null);
+            if (abortControllerRef.current?.signal === signal) {
+                abortControllerRef.current = null;
+                setLoadingAction(null);
+            }
         }
     };
 
@@ -201,17 +318,25 @@ const StoryWriter: React.FC<StoryWriterProps> = ({
             return;
         }
         const actionKey = `translate-${targetLanguage.toLowerCase()}`;
-        setLoadingAction(actionKey);
-        setError(null);
+        const signal = startAction(actionKey);
         try {
-            const translatedStory = await translateStory(story, targetLanguage, selectedReasoningModel);
-            onPostToPrompt(translatedStory);
+            const translatedStory = await translateStory(story, targetLanguage, selectedReasoningModel, signal);
+            if (!signal.aborted) {
+                onPostToPrompt(translatedStory);
+            }
         } catch (err) {
-            setError((err as Error).message);
+            if (!isAbortError(err)) {
+                setError((err as Error).message);
+            }
         } finally {
-            setLoadingAction(null);
+            if (abortControllerRef.current?.signal === signal) {
+                abortControllerRef.current = null;
+                setLoadingAction(null);
+            }
         }
     };
+
+    const isBusy = Boolean(loadingAction);
 
     return (
         <div className="mt-8 border-t border-gray-700 pt-6">
@@ -236,6 +361,19 @@ const StoryWriter: React.FC<StoryWriterProps> = ({
                 </div>
             )}
 
+            {cancelNotice && (
+                <div className="bg-amber-500/15 border border-amber-500/40 text-amber-200 px-4 py-2.5 rounded-lg mb-4 text-xs sm:text-sm flex items-center justify-between">
+                    <span>{cancelNotice}</span>
+                    <button
+                        type="button"
+                        onClick={() => setCancelNotice(null)}
+                        className="ml-3 text-amber-300 hover:text-white text-xs font-bold cursor-pointer"
+                    >
+                        ปิด
+                    </button>
+                </div>
+            )}
+
             <StoryFileControls
                 fileName={fileName}
                 setFileName={setFileName}
@@ -252,7 +390,7 @@ const StoryWriter: React.FC<StoryWriterProps> = ({
                 placeholder="Write your story here..."
                 value={story}
                 onChange={(e) => setStory(e.target.value)}
-                disabled={!!loadingAction}
+                disabled={isBusy}
             />
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mt-3 mb-4">
@@ -308,15 +446,35 @@ const StoryWriter: React.FC<StoryWriterProps> = ({
                  />
             </div>
 
+            {/* Active processing Stop Banner */}
+            {loadingAction && (
+                <div className="mb-4 px-4 py-2.5 rounded-lg bg-red-950/40 border border-red-500/40 flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-2.5 text-xs sm:text-sm text-gray-200">
+                        <Spinner />
+                        <span>
+                            กำลังประมวลผล <strong className="text-white">{ACTION_LABELS[loadingAction] || loadingAction}</strong> ด้วย <span className="font-mono text-blue-300">{selectedReasoningModel}</span>...
+                        </span>
+                    </div>
+                    <button
+                        type="button"
+                        onClick={handleStop}
+                        className="px-3.5 py-1.5 bg-red-600 hover:bg-red-500 text-white text-xs font-bold rounded-md shadow-md transition-all active:scale-95 flex items-center gap-1.5 cursor-pointer"
+                    >
+                        <Square className="w-3.5 h-3.5 fill-current" />
+                        <span>หยุดการประมวลผล (Stop)</span>
+                    </button>
+                </div>
+            )}
+
             <div className="flex flex-wrap gap-2.5 justify-center">
-                <ActionButton onClick={handleIdea} isLoading={loadingAction === 'idea'} title="Generate the next sentence" className="bg-green-600 hover:bg-green-700 text-white font-bold">Idea</ActionButton>
-                <ActionButton onClick={handleCustomCaption} isLoading={loadingAction === 'caption'} disabled={!story} title="Create an English caption for your story">Custom Caption</ActionButton>
-                <ActionButton onClick={handleThaiCaption} isLoading={loadingAction === 'caption-thai'} disabled={!story} title="Create a Thai caption for your story">Thai Caption</ActionButton>
-                <ActionButton onClick={handleNewThaiCaption} isLoading={loadingAction === 'new-caption-thai'} disabled={!story} title="New image with Thai caption based on story" className="bg-indigo-600 hover:bg-indigo-700 text-white">New Thai Caption</ActionButton>
-                <ActionButton onClick={handlePolish} isLoading={loadingAction === 'polish'} disabled={!story} title="Rewrite the story professionally">Polish</ActionButton>
-                <ActionButton onClick={handlePost} disabled={!story} title="Post story to main prompt" className="bg-blue-600 hover:bg-blue-500">Post</ActionButton>
-                <ActionButton onClick={() => handleTranslate('Thai')} isLoading={loadingAction === 'translate-thai'} disabled={!story} title="Translate story to Thai and post to prompt">Thai</ActionButton>
-                <ActionButton onClick={() => handleTranslate('English')} isLoading={loadingAction === 'translate-english'} disabled={!story} title="Translate story to English and post to prompt">English</ActionButton>
+                <ActionButton onClick={handleIdea} onStop={handleStop} isLoading={loadingAction === 'idea'} disabled={isBusy} title="Generate the next sentence" className="bg-green-600 hover:bg-green-700 text-white font-bold">Idea</ActionButton>
+                <ActionButton onClick={handleCustomCaption} onStop={handleStop} isLoading={loadingAction === 'caption'} disabled={!story || isBusy} title="Create an English caption for your story">Custom Caption</ActionButton>
+                <ActionButton onClick={handleThaiCaption} onStop={handleStop} isLoading={loadingAction === 'caption-thai'} disabled={!story || isBusy} title="Create a Thai caption for your story">Thai Caption</ActionButton>
+                <ActionButton onClick={handleNewThaiCaption} onStop={handleStop} isLoading={loadingAction === 'new-caption-thai'} disabled={!story || isBusy} title="New image with Thai caption based on story" className="bg-indigo-600 hover:bg-indigo-700 text-white">New Thai Caption</ActionButton>
+                <ActionButton onClick={handlePolish} onStop={handleStop} isLoading={loadingAction === 'polish'} disabled={!story || isBusy} title="Rewrite the story professionally">Polish</ActionButton>
+                <ActionButton onClick={handlePost} disabled={!story || isBusy} title="Post story to main prompt" className="bg-blue-600 hover:bg-blue-500">Post</ActionButton>
+                <ActionButton onClick={() => handleTranslate('Thai')} onStop={handleStop} isLoading={loadingAction === 'translate-thai'} disabled={!story || isBusy} title="Translate story to Thai and post to prompt">Thai</ActionButton>
+                <ActionButton onClick={() => handleTranslate('English')} onStop={handleStop} isLoading={loadingAction === 'translate-english'} disabled={!story || isBusy} title="Translate story to English and post to prompt">English</ActionButton>
                 <ActionButton 
                     onClick={handleCopy} 
                     disabled={!story} 
@@ -332,10 +490,12 @@ const StoryWriter: React.FC<StoryWriterProps> = ({
                         <span>Copy</span>
                     )}
                 </ActionButton>
-                <ActionButton onClick={handleClear} disabled={!story} title="Clear story text">Clear</ActionButton>
+                <ActionButton onClick={handleClear} disabled={!story || isBusy} title="Clear story text">Clear</ActionButton>
                 <ActionButton 
                     onClick={handleRandomDharmaClick} 
+                    onStop={handleStop}
                     isLoading={loadingAction === 'random-dharma'} 
+                    disabled={isBusy}
                     title="สุ่มเลือกหลักธรรมคำสอนหรือเรื่องราวจากพระไตรปิฎกด้วย AI" 
                     className="bg-amber-600 hover:bg-amber-500 text-white font-semibold"
                 >
@@ -346,7 +506,9 @@ const StoryWriter: React.FC<StoryWriterProps> = ({
                 </ActionButton>
                 <ActionButton 
                     onClick={handleRandomNewsClick} 
+                    onStop={handleStop}
                     isLoading={loadingAction === 'random-news'} 
+                    disabled={isBusy}
                     title="สุ่มข่าวสารสำคัญที่เป็นกระแสโลกหรือในไทยด้วย AI" 
                     className="bg-sky-600 hover:bg-sky-500 text-white font-semibold"
                 >
@@ -359,7 +521,7 @@ const StoryWriter: React.FC<StoryWriterProps> = ({
             
             <div className="mt-4 text-center">
                 <p className="text-xs text-gray-500">
-                    * ทิป: เลือกสมอง (Reasoning Model) เป็น <span className="text-blue-400">Flash</span> เพื่อประหยัดโควต้า หรือ <span className="text-indigo-400">Pro</span> เพื่อความลุ่มลึกในการต่อเนื้อเรื่อง
+                    * ทิป: เลือกสมอง (Reasoning Model) เป็น <span className="text-blue-400">Flash</span> เพื่อประหยัดโควต้า หรือ <span className="text-indigo-400">Pro</span> เพื่อความลุ่มลึกในการต่อเนื้อเรื่อง (หากรอนานสามารถกดปุ่ม <span className="text-red-400">หยุด</span> เพื่อสลับ Model ได้ทันที)
                 </p>
             </div>
 

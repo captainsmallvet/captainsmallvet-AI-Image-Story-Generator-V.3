@@ -14,6 +14,8 @@ interface GeneratedImagesDisplayProps {
     onCaption: (imageSrc: string, index: number) => void;
     onRemoveText: (imageSrc: string, index: number) => void;
     onExpand: (imageSrc: string, index: number, targetAspectRatio: AspectRatio) => void;
+    onStopGenerate?: () => void;
+    onStopProcessing?: () => void;
 }
 
 export const GeneratedImagesDisplay: React.FC<GeneratedImagesDisplayProps> = ({
@@ -26,15 +28,31 @@ export const GeneratedImagesDisplay: React.FC<GeneratedImagesDisplayProps> = ({
     onDescribe,
     onCaption,
     onRemoveText,
-    onExpand
+    onExpand,
+    onStopGenerate,
+    onStopProcessing
 }) => {
     return (
         <main className="mb-10">
             {loading ? (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 w-full max-w-5xl mx-auto">
-                    {Array.from({ length: loadingCount }).map((_, index) => (
-                        <ImagePlaceholder key={index} aspectRatio={aspectRatio} />
-                    ))}
+                <div className="w-full max-w-5xl mx-auto space-y-4">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 w-full">
+                        {Array.from({ length: loadingCount }).map((_, index) => (
+                            <ImagePlaceholder key={index} aspectRatio={aspectRatio} />
+                        ))}
+                    </div>
+                    {onStopGenerate && (
+                        <div className="flex justify-center">
+                            <button
+                                type="button"
+                                onClick={onStopGenerate}
+                                className="px-5 py-2.5 bg-red-600 hover:bg-red-500 text-white text-sm font-bold rounded-lg shadow-lg transition-all active:scale-95 flex items-center gap-2 cursor-pointer"
+                            >
+                                <span className="w-3 h-3 bg-white rounded-xs inline-block" />
+                                <span>หยุดการสร้างภาพ (Stop)</span>
+                            </button>
+                        </div>
+                    )}
                 </div>
             ) : images.length > 0 ? (
                 <div className={`grid ${images.length === 1 ? 'grid-cols-1' : 'sm:grid-cols-2'} gap-6 w-full ${images.length === 1 ? 'max-w-3xl' : 'max-w-5xl'} mx-auto`}>
@@ -50,6 +68,7 @@ export const GeneratedImagesDisplay: React.FC<GeneratedImagesDisplayProps> = ({
                             onCaption={onCaption}
                             onRemoveText={onRemoveText}
                             onExpand={onExpand}
+                            onStopProcessing={onStopProcessing}
                         />
                     ))}
                 </div>

@@ -6,7 +6,8 @@ import {
     suggestCaption, 
     enhancePrompt, 
     generateConcept, 
-    expandImage
+    expandImage,
+    isAbortError
 } from './services/geminiService';
 import { ASPECT_RATIOS, AspectRatio, ImageStyleKey, ImageModelKey, ReasoningModelKey } from './constants';
 import { 
@@ -23,7 +24,7 @@ import { blobToBase64 } from './utils/imageUtils';
 import PromptActions from './components/PromptActions';
 import StoryWriter from './components/StoryWriter';
 import { DetailedErrorPopup } from './components/DetailedErrorPopup';
-import { AlertTriangle } from 'lucide-react';
+import { AlertTriangle, Square } from 'lucide-react';
 import { useApiKey } from './hooks/useApiKey';
 import ApiKeyHeader from './components/ApiKeyHeader';
 import GeneratedImagesDisplay from './components/GeneratedImagesDisplay';
@@ -129,7 +130,65 @@ const App: React.FC = () => {
     const [loadingCount, setLoadingCount] = useState<number>(0);
     const [processingAction, setProcessingAction] = useState<string | null>(null);
     const [promptActionLoading, setPromptActionLoading] = useState<string | null>(null);
+    const [cancelNotice, setCancelNotice] = useState<string | null>(null);
     const promptTextareaRef = useRef<HTMLTextAreaElement>(null);
+    const imageAbortControllerRef = useRef<AbortController | null>(null);
+    const promptAbortControllerRef = useRef<AbortController | null>(null);
+    const processingAbortControllerRef = useRef<AbortController | null>(null);
+    const cancelNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+    useEffect(() => {
+        return () => {
+            imageAbortControllerRef.current?.abort();
+            promptAbortControllerRef.current?.abort();
+            processingAbortControllerRef.current?.abort();
+            if (cancelNoticeTimerRef.current) clearTimeout(cancelNoticeTimerRef.current);
+        };
+    }, []);
+
+    const showCancelNotice = useCallback((message: string) => {
+        if (cancelNoticeTimerRef.current) clearTimeout(cancelNoticeTimerRef.current);
+        setCancelNotice(message);
+        cancelNoticeTimerRef.current = setTimeout(() => {
+            setCancelNotice(null);
+        }, 5000);
+    }, []);
+
+    const handleStopGenerate = useCallback(() => {
+        if (imageAbortControllerRef.current) {
+            imageAbortControllerRef.current.abort();
+            imageAbortControllerRef.current = null;
+        }
+        setLoading(false);
+        setLoadingCount(0);
+        showCancelNotice('หยุดการสร้างภาพเรียบร้อยแล้ว — สามารถเปลี่ยน Model หรือแก้ไข Prompt แล้วกดสร้างใหม่ได้ทันที');
+    }, [showCancelNotice]);
+
+    const handleStopPromptAction = useCallback(() => {
+        if (promptAbortControllerRef.current) {
+            promptAbortControllerRef.current.abort();
+            promptAbortControllerRef.current = null;
+        }
+        if (imageAbortControllerRef.current) {
+            imageAbortControllerRef.current.abort();
+            imageAbortControllerRef.current = null;
+        }
+        setPromptActionLoading(null);
+        setLoading(false);
+        setLoadingCount(0);
+        showCancelNotice('หยุดการประมวลผล Prompt เรียบร้อยแล้ว — สามารถเปลี่ยน Model แล้วลองใหม่ได้ทันที');
+    }, [showCancelNotice]);
+
+    const handleStopProcessingAction = useCallback(() => {
+        if (processingAbortControllerRef.current) {
+            processingAbortControllerRef.current.abort();
+            processingAbortControllerRef.current = null;
+        }
+        setProcessingAction(null);
+        setLoading(false);
+        setLoadingCount(0);
+        showCancelNotice('หยุดการประมวลผลรูปภาพเรียบร้อยแล้ว — สามารถเปลี่ยน Model แล้วลองใหม่ได้ทันที');
+    }, [showCancelNotice]);
 
     const handleGenerate = useCallback(async (count: 1 | 4) => {
         if (!prompt.trim()) {
@@ -148,8 +207,15 @@ const App: React.FC = () => {
             }
         }
 
+        if (imageAbortControllerRef.current) {
+            imageAbortControllerRef.current.abort();
+        }
+        const controller = new AbortController();
+        imageAbortControllerRef.current = controller;
+
         setLoading(true);
         setError(null);
+        setCancelNotice(null);
         setImages([]);
         
         const isGeminiModel = imageModel === 'gemini-2.5-flash-image' || imageModel === 'gemini-3-pro-image-preview';
@@ -159,12 +225,17 @@ const App: React.FC = () => {
         try {
             let generatedImages: string[];
             if (referenceImages.length > 0) {
-                 generatedImages = await generateFromImageAndText(prompt, referenceImages);
+                 generatedImages = await generateFromImageAndText(prompt, referenceImages, controller.signal);
             } else {
-                 generatedImages = await generateFromText(prompt, effectiveCount as 1 | 4, aspectRatio, style, imageModel);
+                 generatedImages = await generateFromText(prompt, effectiveCount as 1 | 4, aspectRatio, style, imageModel, controller.signal);
             }
-            setImages(generatedImages);
+            if (!controller.signal.aborted) {
+                setImages(generatedImages);
+            }
         } catch (err) {
+            if (isAbortError(err)) {
+                return;
+            }
             if (err instanceof Error) {
                 if (err.message.includes("Requested entity was not found") || err.message.includes("API_KEY_INVALID")) {
                      try {
@@ -181,8 +252,11 @@ const App: React.FC = () => {
                 setError("An unknown error occurred.");
             }
         } finally {
-            setLoading(false);
-            setLoadingCount(0);
+            if (imageAbortControllerRef.current === controller) {
+                imageAbortControllerRef.current = null;
+                setLoading(false);
+                setLoadingCount(0);
+            }
         }
     }, [prompt, aspectRatio, style, imageModel, referenceImages]);
 
@@ -225,37 +299,62 @@ const App: React.FC = () => {
     }, []);
 
     const handleDescribe = useCallback(async (imageSrc: string, index: number) => {
+        if (processingAbortControllerRef.current) processingAbortControllerRef.current.abort();
+        const controller = new AbortController();
+        processingAbortControllerRef.current = controller;
+
         setProcessingAction(`describe-${index}`);
         setError(null);
+        setCancelNotice(null);
         try {
-            const description = await describeImage(imageSrc, reasoningModel);
-            setPrompt(description);
+            const description = await describeImage(imageSrc, reasoningModel, controller.signal);
+            if (!controller.signal.aborted) {
+                setPrompt(description);
+            }
         } catch (err) {
-            setError((err as Error).message);
+            if (!isAbortError(err)) setError((err as Error).message);
         } finally {
-            setProcessingAction(null);
+            if (processingAbortControllerRef.current === controller) {
+                processingAbortControllerRef.current = null;
+                setProcessingAction(null);
+            }
         }
     }, [reasoningModel]);
     
     const handleCaption = useCallback(async (imageSrc: string, index: number) => {
+        if (processingAbortControllerRef.current) processingAbortControllerRef.current.abort();
+        const controller = new AbortController();
+        processingAbortControllerRef.current = controller;
+
         setProcessingAction(`caption-${index}`);
         setError(null);
+        setCancelNotice(null);
         try {
-            const caption = await suggestCaption(imageSrc, reasoningModel, maxCaptionLength);
-            setReferenceImages([imageSrc]);
-            const isThai = /[ก-ฮ]/.test(caption);
-            const textType = isThai ? "Thai text" : "text";
-            setPrompt(`Recreate the image in [ref-1], but add the following ${textType} as a caption: "${caption}". The ${textType} should be elegantly placed in a suitable position, using a beautiful font with a color that is easily readable against the background. Do not obscure important details like faces or key subjects. The ${textType} MUST be clear and readable, using the exact characters provided without translation.`);
+            const caption = await suggestCaption(imageSrc, reasoningModel, maxCaptionLength, controller.signal);
+            if (!controller.signal.aborted) {
+                setReferenceImages([imageSrc]);
+                const isThai = /[ก-ฮ]/.test(caption);
+                const textType = isThai ? "Thai text" : "text";
+                setPrompt(`Recreate the image in [ref-1], but add the following ${textType} as a caption: "${caption}". The ${textType} should be elegantly placed in a suitable position, using a beautiful font with a color that is easily readable against the background. Do not obscure important details like faces or key subjects. The ${textType} MUST be clear and readable, using the exact characters provided without translation.`);
+            }
         } catch (err) {
-            setError((err as Error).message);
+            if (!isAbortError(err)) setError((err as Error).message);
         } finally {
-            setProcessingAction(null);
+            if (processingAbortControllerRef.current === controller) {
+                processingAbortControllerRef.current = null;
+                setProcessingAction(null);
+            }
         }
     }, [reasoningModel, maxCaptionLength]);
     
     const handleRemoveText = useCallback(async (imageSrc: string, index: number) => {
+        if (processingAbortControllerRef.current) processingAbortControllerRef.current.abort();
+        const controller = new AbortController();
+        processingAbortControllerRef.current = controller;
+
         setProcessingAction(`remove-text-${index}`);
         setError(null);
+        setCancelNotice(null);
         const newPrompt = `Analyze the image provided in [ref-1] and remove all text, words, characters and logos. Reconstruct the areas where the text was removed to look natural and seamless with the rest of the image.`;
         const newReferenceImages = [imageSrc];
         setPrompt(newPrompt);
@@ -264,34 +363,49 @@ const App: React.FC = () => {
         setImages([]);
         setLoadingCount(1);
         try {
-            const generatedImages = await generateFromImageAndText(newPrompt, newReferenceImages);
-            setImages(generatedImages);
+            const generatedImages = await generateFromImageAndText(newPrompt, newReferenceImages, controller.signal);
+            if (!controller.signal.aborted) {
+                setImages(generatedImages);
+            }
         } catch (err) {
-            setError((err as Error).message);
+            if (!isAbortError(err)) setError((err as Error).message);
         } finally {
-            setLoading(false);
-            setLoadingCount(0);
-            setProcessingAction(null);
+            if (processingAbortControllerRef.current === controller) {
+                processingAbortControllerRef.current = null;
+                setLoading(false);
+                setLoadingCount(0);
+                setProcessingAction(null);
+            }
         }
     }, []);
 
     const handleExpandImage = useCallback(async (imageSrc: string, index: number, targetAspectRatio: AspectRatio) => {
+        if (processingAbortControllerRef.current) processingAbortControllerRef.current.abort();
+        const controller = new AbortController();
+        processingAbortControllerRef.current = controller;
+
         setProcessingAction(`expand-${index}`);
         setLoading(true);
         setError(null);
+        setCancelNotice(null);
         setImages([]);
         setLoadingCount(1);
         setAspectRatio(targetAspectRatio);
         try {
-            const expandedImages = await expandImage(imageSrc, targetAspectRatio);
-            setImages(expandedImages);
+            const expandedImages = await expandImage(imageSrc, targetAspectRatio, controller.signal);
+            if (!controller.signal.aborted) {
+                setImages(expandedImages);
+            }
         } catch (err) {
-            setError((err as Error).message);
+            if (!isAbortError(err)) setError((err as Error).message);
         } finally {
-            setLoading(false);
-            setLoadingCount(0);
-            setProcessingAction(null);
-            setAspectRatio('16:9');
+            if (processingAbortControllerRef.current === controller) {
+                processingAbortControllerRef.current = null;
+                setLoading(false);
+                setLoadingCount(0);
+                setProcessingAction(null);
+                setAspectRatio('16:9');
+            }
         }
     }, []);
 
@@ -309,15 +423,25 @@ const App: React.FC = () => {
             setError("No reference image available to describe.");
             return;
         }
+        if (promptAbortControllerRef.current) promptAbortControllerRef.current.abort();
+        const controller = new AbortController();
+        promptAbortControllerRef.current = controller;
+
         setPromptActionLoading('describe-ref-1');
         setError(null);
+        setCancelNotice(null);
         try {
-            const description = await describeImage(referenceImages[0], reasoningModel);
-            setPrompt(description);
+            const description = await describeImage(referenceImages[0], reasoningModel, controller.signal);
+            if (!controller.signal.aborted) {
+                setPrompt(description);
+            }
         } catch (err) {
-            setError((err as Error).message);
+            if (!isAbortError(err)) setError((err as Error).message);
         } finally {
-            setPromptActionLoading(null);
+            if (promptAbortControllerRef.current === controller) {
+                promptAbortControllerRef.current = null;
+                setPromptActionLoading(null);
+            }
         }
     }, [referenceImages, reasoningModel]);
 
@@ -326,18 +450,28 @@ const App: React.FC = () => {
             setError("No reference image available to caption.");
             return;
         }
+        if (promptAbortControllerRef.current) promptAbortControllerRef.current.abort();
+        const controller = new AbortController();
+        promptAbortControllerRef.current = controller;
+
         setPromptActionLoading('caption-ref-1');
         setError(null);
+        setCancelNotice(null);
         try {
-            const caption = await suggestCaption(referenceImages[0], reasoningModel, maxCaptionLength);
-            setReferenceImages([referenceImages[0]]);
-            const isThai = /[ก-ฮ]/.test(caption);
-            const textType = isThai ? "Thai text" : "text";
-            setPrompt(`Recreate the image in [ref-1], but add the following ${textType} as a caption: "${caption}". The ${textType} should be elegantly placed in a suitable position, using a beautiful font with a color that is easily readable against the background. Do not obscure important details like faces or key subjects. The ${textType} MUST be clear and readable, using the exact characters provided without translation.`);
+            const caption = await suggestCaption(referenceImages[0], reasoningModel, maxCaptionLength, controller.signal);
+            if (!controller.signal.aborted) {
+                setReferenceImages([referenceImages[0]]);
+                const isThai = /[ก-ฮ]/.test(caption);
+                const textType = isThai ? "Thai text" : "text";
+                setPrompt(`Recreate the image in [ref-1], but add the following ${textType} as a caption: "${caption}". The ${textType} should be elegantly placed in a suitable position, using a beautiful font with a color that is easily readable against the background. Do not obscure important details like faces or key subjects. The ${textType} MUST be clear and readable, using the exact characters provided without translation.`);
+            }
         } catch (err) {
-            setError((err as Error).message);
+            if (!isAbortError(err)) setError((err as Error).message);
         } finally {
-            setPromptActionLoading(null);
+            if (promptAbortControllerRef.current === controller) {
+                promptAbortControllerRef.current = null;
+                setPromptActionLoading(null);
+            }
         }
     }, [referenceImages, reasoningModel, maxCaptionLength]);
 
@@ -346,8 +480,13 @@ const App: React.FC = () => {
             setError("No reference image available to process.");
             return;
         }
+        if (promptAbortControllerRef.current) promptAbortControllerRef.current.abort();
+        const controller = new AbortController();
+        promptAbortControllerRef.current = controller;
+
         setPromptActionLoading('remove-text-ref-1');
         setError(null);
+        setCancelNotice(null);
         const newPrompt = `Analyze the image provided in [ref-1] and remove all text, words, characters and logos. Reconstruct the areas where the text was removed to look natural and seamless with the rest of the image.`;
         const newReferenceImages = [referenceImages[0]];
         setPrompt(newPrompt);
@@ -356,14 +495,19 @@ const App: React.FC = () => {
         setImages([]);
         setLoadingCount(1);
         try {
-            const generatedImages = await generateFromImageAndText(newPrompt, newReferenceImages);
-            setImages(generatedImages);
+            const generatedImages = await generateFromImageAndText(newPrompt, newReferenceImages, controller.signal);
+            if (!controller.signal.aborted) {
+                setImages(generatedImages);
+            }
         } catch (err) {
-            setError((err as Error).message);
+            if (!isAbortError(err)) setError((err as Error).message);
         } finally {
-            setLoading(false);
-            setLoadingCount(0);
-            setPromptActionLoading(null);
+            if (promptAbortControllerRef.current === controller) {
+                promptAbortControllerRef.current = null;
+                setLoading(false);
+                setLoadingCount(0);
+                setPromptActionLoading(null);
+            }
         }
     }, [referenceImages]);
 
@@ -372,22 +516,32 @@ const App: React.FC = () => {
             setError("No reference image available to expand.");
             return;
         }
+        if (promptAbortControllerRef.current) promptAbortControllerRef.current.abort();
+        const controller = new AbortController();
+        promptAbortControllerRef.current = controller;
+
         setPromptActionLoading('expand-ref-1');
         setLoading(true);
         setError(null);
+        setCancelNotice(null);
         setImages([]);
         setLoadingCount(1);
         setAspectRatio(targetAspectRatio);
         try {
-            const expandedImages = await expandImage(referenceImages[0], targetAspectRatio);
-            setImages(expandedImages);
+            const expandedImages = await expandImage(referenceImages[0], targetAspectRatio, controller.signal);
+            if (!controller.signal.aborted) {
+                setImages(expandedImages);
+            }
         } catch (err) {
-            setError((err as Error).message);
+            if (!isAbortError(err)) setError((err as Error).message);
         } finally {
-            setLoading(false);
-            setLoadingCount(0);
-            setPromptActionLoading(null);
-            setAspectRatio('16:9');
+            if (promptAbortControllerRef.current === controller) {
+                promptAbortControllerRef.current = null;
+                setLoading(false);
+                setLoadingCount(0);
+                setPromptActionLoading(null);
+                setAspectRatio('16:9');
+            }
         }
     }, [referenceImages]);
 
@@ -396,15 +550,25 @@ const App: React.FC = () => {
             setError("Prompt is empty, nothing to enhance.");
             return;
         }
+        if (promptAbortControllerRef.current) promptAbortControllerRef.current.abort();
+        const controller = new AbortController();
+        promptAbortControllerRef.current = controller;
+
         setPromptActionLoading('enhance');
         setError(null);
+        setCancelNotice(null);
         try {
-            const enhanced = await enhancePrompt(prompt, reasoningModel);
-            setPrompt(enhanced);
+            const enhanced = await enhancePrompt(prompt, reasoningModel, controller.signal);
+            if (!controller.signal.aborted) {
+                setPrompt(enhanced);
+            }
         } catch (err) {
-            setError((err as Error).message);
+            if (!isAbortError(err)) setError((err as Error).message);
         } finally {
-            setPromptActionLoading(null);
+            if (promptAbortControllerRef.current === controller) {
+                promptAbortControllerRef.current = null;
+                setPromptActionLoading(null);
+            }
         }
     }, [prompt, reasoningModel]);
 
@@ -413,15 +577,25 @@ const App: React.FC = () => {
             setError("Prompt is empty, cannot generate concept.");
             return;
         }
+        if (promptAbortControllerRef.current) promptAbortControllerRef.current.abort();
+        const controller = new AbortController();
+        promptAbortControllerRef.current = controller;
+
         setPromptActionLoading('concept');
         setError(null);
+        setCancelNotice(null);
         try {
-            const concept = await generateConcept(prompt, reasoningModel);
-            setPrompt(concept);
+            const concept = await generateConcept(prompt, reasoningModel, controller.signal);
+            if (!controller.signal.aborted) {
+                setPrompt(concept);
+            }
         } catch (err) {
-            setError((err as Error).message);
+            if (!isAbortError(err)) setError((err as Error).message);
         } finally {
-            setPromptActionLoading(null);
+            if (promptAbortControllerRef.current === controller) {
+                promptAbortControllerRef.current = null;
+                setPromptActionLoading(null);
+            }
         }
     }, [prompt, reasoningModel]);
 
@@ -471,6 +645,8 @@ const App: React.FC = () => {
                     onCaption={handleCaption}
                     onRemoveText={handleRemoveText}
                     onExpand={handleExpandImage}
+                    onStopGenerate={handleStopGenerate}
+                    onStopProcessing={handleStopProcessingAction}
                 />
 
                 <section id="controls" className="bg-gray-800/50 backdrop-blur-md rounded-lg p-4 sm:p-6 shadow-xl max-w-4xl mx-auto border border-gray-700">
@@ -488,6 +664,19 @@ const App: React.FC = () => {
                                  <AlertTriangle className="w-3.5 h-3.5 text-red-400" />
                                  <span>รายละเอียดเชิงลึก</span>
                              </button>
+                        </div>
+                    )}
+
+                    {cancelNotice && (
+                        <div className="bg-amber-500/15 border border-amber-500/40 text-amber-200 px-4 py-2.5 rounded-lg mb-4 text-xs sm:text-sm flex items-center justify-between">
+                            <span>{cancelNotice}</span>
+                            <button
+                                type="button"
+                                onClick={() => setCancelNotice(null)}
+                                className="ml-3 text-amber-300 hover:text-white text-xs font-bold cursor-pointer"
+                            >
+                                ปิด
+                            </button>
                         </div>
                     )}
                     
@@ -526,6 +715,7 @@ const App: React.FC = () => {
                         onExpand={handleExpandRef1}
                         onEnhance={handleEnhancePrompt}
                         onConcept={handleConcept}
+                        onStop={handleStopPromptAction}
                         loadingAction={promptActionLoading}
                     />
 
@@ -539,21 +729,35 @@ const App: React.FC = () => {
                     />
                     
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-6">
-                        <button
-                            onClick={() => handleGenerate(1)}
-                            disabled={loading || !prompt.trim()}
-                            className={`bg-blue-600 hover:bg-blue-700 disabled:bg-gray-600 text-white font-bold py-3 rounded-md transition-all shadow-md active:scale-95 cursor-pointer ${(isGeminiImageModel || referenceImages.length > 0) ? 'sm:col-span-2' : ''}`}
-                        >
-                            {loading && loadingCount === 1 ? <Spinner /> : `Generate`}
-                        </button>
-                        {!(isGeminiImageModel || referenceImages.length > 0) && (
-                             <button
-                                onClick={() => handleGenerate(4)}
-                                disabled={loading || !prompt.trim()}
-                                className="bg-indigo-600 hover:bg-indigo-700 disabled:bg-gray-600 text-white font-bold py-3 rounded-md transition-all shadow-md active:scale-95 cursor-pointer"
+                        {loading ? (
+                            <button
+                                type="button"
+                                onClick={handleStopGenerate}
+                                className="sm:col-span-2 bg-red-600 hover:bg-red-500 text-white font-bold py-3 rounded-md transition-all shadow-md active:scale-95 cursor-pointer flex items-center justify-center gap-2.5"
                             >
-                                {loading && loadingCount === 4 ? <Spinner /> : 'Generate 4 Images'}
+                                <Spinner />
+                                <Square className="w-4 h-4 fill-current" />
+                                <span>หยุดการสร้างภาพ (Stop)</span>
                             </button>
+                        ) : (
+                            <>
+                                <button
+                                    onClick={() => handleGenerate(1)}
+                                    disabled={loading || !prompt.trim()}
+                                    className={`bg-blue-600 hover:bg-blue-700 disabled:bg-gray-600 text-white font-bold py-3 rounded-md transition-all shadow-md active:scale-95 cursor-pointer ${(isGeminiImageModel || referenceImages.length > 0) ? 'sm:col-span-2' : ''}`}
+                                >
+                                    Generate
+                                </button>
+                                {!(isGeminiImageModel || referenceImages.length > 0) && (
+                                     <button
+                                        onClick={() => handleGenerate(4)}
+                                        disabled={loading || !prompt.trim()}
+                                        className="bg-indigo-600 hover:bg-indigo-700 disabled:bg-gray-600 text-white font-bold py-3 rounded-md transition-all shadow-md active:scale-95 cursor-pointer"
+                                    >
+                                        Generate 4 Images
+                                    </button>
+                                )}
+                            </>
                         )}
                     </div>
                     <StoryWriter 

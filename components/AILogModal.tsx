@@ -129,7 +129,8 @@ export const AILogModal: React.FC<AILogModalProps> = ({ isOpen, onClose }) => {
                                 logs.map((log) => {
                                     const isSelected = selectedLog?.id === log.id;
                                     const isFallback = log.fallbackOccurred;
-                                    const isSuccess = log.status !== 'error';
+                                    const isCancelled = log.status === 'cancelled';
+                                    const isSuccess = log.status === 'success' || log.status === 'fallback_success';
 
                                     return (
                                         <div
@@ -151,7 +152,12 @@ export const AILogModal: React.FC<AILogModalProps> = ({ isOpen, onClose }) => {
                                             </div>
 
                                             <div className="flex items-center gap-1.5 text-xs mb-1.5">
-                                                {isSuccess ? (
+                                                {isCancelled ? (
+                                                    <span className="flex items-center gap-1 px-1.5 py-0.5 rounded bg-gray-600/30 text-gray-300 text-[10px] font-semibold border border-gray-500/40">
+                                                        <X className="w-3 h-3" />
+                                                        Cancelled
+                                                    </span>
+                                                ) : isSuccess ? (
                                                     isFallback ? (
                                                         <span className="flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 text-[10px] font-semibold border border-amber-500/30">
                                                             <Shuffle className="w-3 h-3" />

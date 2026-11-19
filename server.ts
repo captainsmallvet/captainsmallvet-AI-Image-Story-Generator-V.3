@@ -55,6 +55,17 @@ app.get('/api/ai/health', (req: Request, res: Response) => {
   });
 });
 
+// Helper to create an AbortController bound to client disconnect
+const createRequestAbortController = (res: Response): AbortController => {
+  const abortController = new AbortController();
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      abortController.abort(new Error('Client aborted request'));
+    }
+  });
+  return abortController;
+};
+
 /**
  * Text & Reasoning Generation Endpoint with Smart Cascade Fallback
  */
@@ -73,15 +84,19 @@ app.post('/api/ai/generate-text', async (req: Request, res: Response) => {
     });
   }
 
+  const abortController = createRequestAbortController(res);
   const modelsToTry = buildSmartFallbackCascade(requestedModel, 'text');
   const fallbackPath: string[] = [];
   let lastError: Error | null = null;
   const ai = new GoogleGenAI({ apiKey });
 
   for (const model of modelsToTry) {
+    if (abortController.signal.aborted) break;
     try {
       fallbackPath.push(model);
-      const config: any = {};
+      const config: any = {
+        abortSignal: abortController.signal
+      };
       if (systemInstruction) {
         config.systemInstruction = systemInstruction;
       }
@@ -89,8 +104,10 @@ app.post('/api/ai/generate-text', async (req: Request, res: Response) => {
       const response = await ai.models.generateContent({
         model,
         contents: prompt,
-        config: Object.keys(config).length > 0 ? config : undefined
+        config
       });
+
+      if (abortController.signal.aborted) break;
 
       const text = response.text || '';
       const latencyMs = Date.now() - startTime;
@@ -106,9 +123,18 @@ app.post('/api/ai/generate-text', async (req: Request, res: Response) => {
         keySource
       });
     } catch (err: any) {
+      if (abortController.signal.aborted || err?.name === 'AbortError') {
+        console.log(`[Proxy Abort] Request cancelled by client during model '${model}'.`);
+        break;
+      }
       lastError = err;
       console.warn(`[Proxy Fallback] Model '${model}' failed: ${err.message || err}. Trying next fallback in cascade...`);
     }
+  }
+
+  if (abortController.signal.aborted || res.writableEnded) {
+    if (!res.writableEnded) res.status(499).end();
+    return;
   }
 
   const latencyMs = Date.now() - startTime;
@@ -145,6 +171,7 @@ app.post('/api/ai/generate-images', async (req: Request, res: Response) => {
     });
   }
 
+  const abortController = createRequestAbortController(res);
   const ai = new GoogleGenAI({ apiKey });
   const hasReferences = Array.isArray(referenceImages) && referenceImages.length > 0;
   const modelsToTry = buildSmartFallbackCascade(requestedModel, 'image');
@@ -152,6 +179,7 @@ app.post('/api/ai/generate-images', async (req: Request, res: Response) => {
   let lastError: Error | null = null;
 
   for (const model of modelsToTry) {
+    if (abortController.signal.aborted) break;
     try {
       fallbackPath.push(model);
       const isImagen = model.toLowerCase().includes('imagen');
@@ -167,8 +195,13 @@ app.post('/api/ai/generate-images', async (req: Request, res: Response) => {
 
         const response = await ai.models.generateContent({
           model,
-          contents: { parts }
+          contents: { parts },
+          config: {
+            abortSignal: abortController.signal
+          }
         });
+
+        if (abortController.signal.aborted) break;
 
         const images: string[] = [];
         for (const part of response.candidates?.[0]?.content?.parts ?? []) {
@@ -198,9 +231,12 @@ app.post('/api/ai/generate-images', async (req: Request, res: Response) => {
           config: {
             numberOfImages: (count === 4 ? 4 : 1) as any,
             aspectRatio: aspectRatio as any,
-            outputMimeType: 'image/png'
+            outputMimeType: 'image/png',
+            abortSignal: abortController.signal
           }
         });
+
+        if (abortController.signal.aborted) break;
 
         const images = (response.generatedImages || []).map(
           img => `data:image/png;base64,${img.image.imageBytes}`
@@ -225,11 +261,14 @@ app.post('/api/ai/generate-images', async (req: Request, res: Response) => {
           model,
           contents: { parts: [{ text: prompt }] },
           config: {
+            abortSignal: abortController.signal,
             imageConfig: {
               aspectRatio: aspectRatio as any
             }
           }
         });
+
+        if (abortController.signal.aborted) break;
 
         const images: string[] = [];
         for (const part of response.candidates?.[0]?.content?.parts ?? []) {
@@ -253,9 +292,18 @@ app.post('/api/ai/generate-images', async (req: Request, res: Response) => {
         });
       }
     } catch (err: any) {
+      if (abortController.signal.aborted || err?.name === 'AbortError') {
+        console.log(`[Proxy Abort] Image request cancelled by client during model '${model}'.`);
+        break;
+      }
       lastError = err;
       console.warn(`[Proxy Fallback] Image Model '${model}' failed: ${err.message || err}. Trying next fallback...`);
     }
+  }
+
+  if (abortController.signal.aborted || res.writableEnded) {
+    if (!res.writableEnded) res.status(499).end();
+    return;
   }
 
   res.status(500).json({
@@ -283,6 +331,7 @@ app.post('/api/ai/describe-image', async (req: Request, res: Response) => {
     return res.status(401).json({ error: 'Gemini API Key is missing.' });
   }
 
+  const abortController = createRequestAbortController(res);
   const ai = new GoogleGenAI({ apiKey });
   const { mimeType, data } = parseDataUrl(imageSrc);
   const modelsToTry = buildSmartFallbackCascade(requestedModel, 'text');
@@ -290,6 +339,7 @@ app.post('/api/ai/describe-image', async (req: Request, res: Response) => {
   let lastError: Error | null = null;
 
   for (const model of modelsToTry) {
+    if (abortController.signal.aborted) break;
     try {
       fallbackPath.push(model);
       const response = await ai.models.generateContent({
@@ -299,8 +349,13 @@ app.post('/api/ai/describe-image', async (req: Request, res: Response) => {
             { inlineData: { mimeType, data } },
             { text: prompt }
           ]
+        },
+        config: {
+          abortSignal: abortController.signal
         }
       });
+
+      if (abortController.signal.aborted) break;
 
       return res.json({
         text: response.text || '',
@@ -312,9 +367,18 @@ app.post('/api/ai/describe-image', async (req: Request, res: Response) => {
         keySource
       });
     } catch (err: any) {
+      if (abortController.signal.aborted || err?.name === 'AbortError') {
+        console.log(`[Proxy Abort] Vision request cancelled by client during model '${model}'.`);
+        break;
+      }
       lastError = err;
       console.warn(`[Proxy Fallback] Vision Model '${model}' failed: ${err.message || err}. Trying next...`);
     }
+  }
+
+  if (abortController.signal.aborted || res.writableEnded) {
+    if (!res.writableEnded) res.status(499).end();
+    return;
   }
 
   res.status(500).json({
@@ -340,8 +404,11 @@ const setupServer = async () => {
   } else {
     const distPath = path.resolve(__dirname, 'dist');
     app.use(express.static(distPath));
-    app.get('*', (req: Request, res: Response) => {
-      res.sendFile(path.resolve(distPath, 'index.html'));
+    app.use((req: Request, res: Response, next) => {
+      if ((req.method === 'GET' || req.method === 'HEAD') && !req.path.startsWith('/api/')) {
+        return res.sendFile(path.resolve(distPath, 'index.html'));
+      }
+      next();
     });
   }
 
