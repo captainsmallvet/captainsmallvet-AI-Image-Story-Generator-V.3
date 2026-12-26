@@ -597,7 +597,7 @@ export const describeImage = async (
 export const suggestCaption = async (
     imageSrc: string, 
     model: ReasoningModelKey = 'gemini-3.8-flash', 
-    maxLength: number = 60,
+    maxLength: number = 100,
     signal?: AbortSignal
 ): Promise<string> => {
     if (signal?.aborted) throw createAbortError();
@@ -776,7 +776,7 @@ export const generateStoryCaption = async (
     story: string, 
     model: ReasoningModelKey = 'gemini-3.8-flash', 
     language: 'English' | 'Thai' = 'English', 
-    maxLength: number = 60,
+    maxLength: number = 100,
     signal?: AbortSignal
 ): Promise<string> => {
     const lang = language === 'Thai' ? 'Thai' : 'English';

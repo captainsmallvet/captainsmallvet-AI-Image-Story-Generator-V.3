@@ -48,7 +48,7 @@ const App: React.FC = () => {
 
     const [imageModel, setImageModel] = useState<ImageModelKey>(() => getCachedCentralModels().defaultImageModel || 'gemini-3-pro-image');
     const [reasoningModel, setReasoningModel] = useState<ReasoningModelKey>(() => getCachedCentralModels().defaultTextModel || 'gemini-3.8-flash');
-    const [maxCaptionLength, setMaxCaptionLength] = useState<number>(60);
+    const [maxCaptionLength, setMaxCaptionLength] = useState<number>(100);
 
     const userManuallySelectedTextModelRef = useRef<boolean>(false);
     const userManuallySelectedImageModelRef = useRef<boolean>(false);
