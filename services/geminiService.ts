@@ -16,6 +16,7 @@ import {
     shouldUseDirectClientCalls 
 } from "../utils/environmentUtils";
 import { aiLogService } from "./aiLogService";
+import { getNextStyleContext, saveStyleLineHistory } from "../utils/storyStyleAngles";
 
 // Internal tracker for the active API Key
 let currentActiveApiKey = typeof window !== 'undefined' ? (localStorage.getItem('user_api_key') || '') : '';
@@ -763,13 +764,49 @@ export const generateNextSentence = async (
     signal?: AbortSignal
 ): Promise<string> => {
     const langMap: Record<StoryLanguageKey, string> = {
-        thai: 'Thai',
+        thai: 'Thai (ภาษาไทย)',
         english: 'English',
-        contextual: 'contextual',
+        contextual: 'match the language of the existing story (or Thai if empty)',
     };
-    const prompt = `Continue this story with ONE sentence. Lang: ${langMap[language]}. Style: ${style}.\nStory: ${story}`;
+    const { styleName, angle, avoidCliches, recentSnippets, varietyCode } = getNextStyleContext(style);
+    const hasStory = story.trim().length > 0;
+    const isPoem = style === 'thai_poem';
+
+    const clicheBlock = avoidCliches ? `\n- ข้อควรหลีกเลี่ยง: ${avoidCliches}` : '';
+    const recentBlock = recentSnippets.length > 0
+        ? `\n\nตัวอย่างประโยค/แนวคิดที่เคยสร้างไปแล้วในสไตล์นี้ (ห้ามใช้ไอเดียหรือถ้อยคำซ้ำ):\n${recentSnippets.map((item, idx) => `${idx + 1}. ${item}`).join('\n')}`
+        : '';
+
+    const taskInstruction = isPoem
+        ? (hasStory
+            ? 'เขียนกลอนต่อจากเนื้อเรื่องด้านบนอีก 1 บทหรือ 1 วรรคที่สัมผัสคล้องจองกลมกลืน'
+            : 'เริ่มแต่งกลอนบทใหม่ 1 บทสั้นๆ ที่ไพเราะและชวนติดตาม')
+        : (hasStory
+            ? 'เขียนต่อจากเนื้อเรื่องด้านบนอีกเพียง 1 ประโยคที่ไหลลื่นและเชื่อมต่ออย่างเป็นธรรมชาติ'
+            : 'เปิดเรื่องใหม่ด้วยเพียง 1 ประโยคที่น่าสนใจและชวนให้เขียนต่อ');
+
+    const prompt = `คุณคือนักเขียนมืออาชีพที่ถ่ายทอดงานเขียนได้หลากหลายแง่มุม ไม่ซ้ำซาก
+
+คำสั่งสำหรับรอบนี้ (รหัสความหลากหลาย: ${varietyCode}):
+- งานที่ต้องทำ: ${taskInstruction}
+- ภาษาที่ใช้: ${langMap[language]}
+- สไตล์การเล่าเรื่อง: "${styleName}" (${style})
+- แง่มุม/ทิศทางบังคับสำหรับรอบนี้: "${angle}"${clicheBlock}${recentBlock}
+
+${hasStory ? `เนื้อเรื่องปัจจุบัน:\n${story.trim()}` : 'ยังไม่มีเนื้อเรื่องก่อนหน้า โปรดเริ่มเปิดประเด็นใหม่ให้ตรงกับสไตล์และแง่มุมที่กำหนด'}
+
+ข้อสำคัญ:
+- ตอบเฉพาะข้อความที่แต่งเพิ่มโดยตรงทันที
+- ไม่ต้องมีคำเกริ่นนำ, หัวข้อ, เลขข้อ, เครื่องหมายคำพูดครอบทั้งหมด หรือ markdown backticks ใดๆ`;
+
     const result = await executeTextTask('generateNextSentence', prompt, model, undefined, signal);
-    return result.trim();
+    const trimmed = result.trim();
+
+    if (trimmed && !signal?.aborted) {
+        saveStyleLineHistory(style, trimmed);
+    }
+
+    return trimmed;
 };
 
 export const generateStoryCaption = async (
@@ -806,29 +843,182 @@ export const translateStory = async (
     return result.trim();
 };
 
+const RANDOM_DHARMA_HISTORY_KEY = 'ai_story_random_dharma_history_v1';
+const RANDOM_DHARMA_LAST_CATEGORIES_KEY = 'ai_story_random_dharma_categories_v1';
+const RANDOM_NEWS_HISTORY_KEY = 'ai_story_random_news_history_v1';
+const RANDOM_NEWS_LAST_CATEGORIES_KEY = 'ai_story_random_news_categories_v1';
+const MAX_RANDOM_HISTORY = 25;
+const MAX_RECENT_CATEGORIES = 10;
+
+const DHARMA_CATEGORIES = [
+    'อิทธิบาท ๔ และความเพียรในการสร้างชีวิต',
+    'พรหมวิหาร ๔ (เมตตา กรุณา มุทิตา อุเบกขา)',
+    'นิทานชาดกและอุปมาเปรียบเทียบที่ไม่ค่อยถูกหยิบยก',
+    'ขันติ ความอดทน และการรับมือคำนินทาหรือความไม่พอใจ',
+    'สันโดษ ความพอดี และความสงบใจในชีวิตประจำวัน',
+    'กัลยาณมิตร การคบคน และการเลือกสังคมที่เกื้อกูล',
+    'สติ การรู้เท่าทันอารมณ์ และการจัดการความโกรธ',
+    'ไตรลักษณ์ ความไม่เที่ยง และการปล่อยวางสิ่งที่ควบคุมไม่ได้',
+    'ความกตัญญู การดูแลครอบครัว และผู้มีพระคุณ',
+    'วจีสุจริต ศิลปะแห่งคำพูด และการสื่อสารอย่างอ่อนโยน',
+    'อัปปมาทะ ความไม่ประมาท และคุณค่าของเวลาปัจจุบัน',
+    'ทาน การให้ และการแบ่งปันด้วยจิตใจบริสุทธิ์',
+    'โยนิโสมนสิการ การคิดอย่างแยบคาย และการใช้ปัญญา',
+    'คาถาธรรมบทว่าด้วยการฝึกใจและชนะใจตนเอง',
+    'ฆราวาสธรรมและหลักการใช้ชีวิตคู่หรือครองเรือน',
+    'พระสูตรสั้นๆ ว่าด้วยการปลอบใจและดับความโศกเศร้า',
+    'มงคลชีวิตและหลักการสร้างความเจริญอย่างยั่งยืน',
+    'เรื่องกรรม การกระทำในปัจจุบัน และโอกาสในการเริ่มต้นใหม่'
+];
+
+const DHARMA_ANGLES = [
+    'ใช้อุปมาเปรียบเทียบจากธรรมชาติหรือสิ่งใกล้ตัวให้เห็นภาพชัดเจน',
+    'เล่าเรื่องสั้นจากชาดกหรือพุทธกาลแล้วขมวดเป็นข้อคิดจับใจ',
+    'เชื่อมโยงกับความเหนื่อยล้าและความเครียดของคนยุคปัจจุบัน',
+    'สื่อสารแบบคำปลอบโยนอ่อนโยนสำหรับวันที่ท้อแท้หรือหมดแรงใจ',
+    'เน้นข้อคิดเรื่องความสัมพันธ์ การให้อภัย และการอยู่ร่วมกับผู้อื่น',
+    'เน้นการปลุกพลังใจให้เห็นคุณค่าในตนเองและก้าวต่อไปอย่างมีสติ',
+    'ชวนมองความจริงของโลกให้ใจเบาลงและวางความกังวลลงได้',
+    'เหมาะเป็นข้อคิดเตือนใจสำหรับคนทำงานหรือผู้ที่กำลังตัดสินใจเรื่องสำคัญ'
+];
+
+const NEWS_CATEGORIES = [
+    'ค่าครองชีพ ราคาอาหาร และเงินในกระเป๋า',
+    'ภัยออนไลน์ มิจฉาชีพ และความปลอดภัยไซเบอร์',
+    'สภาพภูมิอากาศ ภัยธรรมชาติ และฝุ่น PM2.5',
+    'สุขภาพ โรคใกล้ตัว และการดูแลสุขภาพจิต',
+    'เทคโนโลยี AI และผลกระทบต่อตลาดแรงงาน',
+    'การคมนาคม รถสาธารณะ และปัญหาการเดินทาง',
+    'การศึกษา ทักษะอนาคต และชีวิตวัยเรียน/วัยรุ่น',
+    'พลังงาน ค่าไฟ ราคาน้ำมัน และพลังงานสะอาด',
+    'เกษตรกรรม ราคาพืชผล และวิถีชุมชนต่างจังหวัด',
+    'ธุรกิจรายย่อย SME ร้านค้าท้องถิ่น และอีคอมเมิร์ซ',
+    'สังคมสูงวัย การดูแลครอบครัว และสวัสดิการ',
+    'กฎหมายใหม่ นโยบายรัฐ และสิทธิผู้บริโภค',
+    'การท่องเที่ยว เมืองรอง และพฤติกรรมนักเดินทาง',
+    'ที่อยู่อาศัย ราคาบ้าน ค่าเช่า และชีวิตคนรุ่นใหม่',
+    'พฤติกรรมโซเชียลมีเดีย และประเด็นสังคมที่คนกำลังถกเถียง',
+    'ความมั่นคงทางอาหาร ขยะพลาสติก และสิ่งแวดล้อมรอบตัว',
+    'สถานการณ์ต่างประเทศหรืออาเซียนที่ส่งผลกระทบต่อคนไทย',
+    'นวัตกรรมเพื่อสังคม ความปลอดภัยสาธารณะ หรือเรื่องราวสร้างแรงบันดาลใจในชุมชน'
+];
+
+const NEWS_ANGLES = [
+    'มุมมองคนทำงานและมนุษย์เงินเดือนในเมืองใหญ่',
+    'มุมมองครอบครัว พ่อแม่ และความต่างระหว่างวัย',
+    'มุมมองผู้บริโภคและข้อควรระวังใกล้ตัวที่หลายคนมองข้าม',
+    'มุมมองชาวบ้าน ชุมชน หรือผู้คนในต่างจังหวัด',
+    'มุมมองเจ้าของร้านค้ารายย่อยและผู้ประกอบการตัวเล็ก',
+    'มุมมองการปรับตัวและทางออกใหม่ๆ ที่กำลังเกิดขึ้น',
+    'มุมมองความเหลื่อมล้ำและการเปลี่ยนแปลงวิถีชีวิตในสังคม',
+    'มุมมองเชื่อมโยงระหว่างเทรนด์โลกกับสิ่งที่กระทบไทยโดยตรง'
+];
+
+const readStoredList = (key: string): string[] => {
+    if (typeof window === 'undefined') return [];
+    try {
+        const raw = window.localStorage.getItem(key);
+        const parsed = raw ? JSON.parse(raw) : [];
+        return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === 'string' && item.trim().length > 0) : [];
+    } catch {
+        return [];
+    }
+};
+
+const writeStoredList = (key: string, items: string[]): void => {
+    if (typeof window === 'undefined') return;
+    try {
+        window.localStorage.setItem(key, JSON.stringify(items));
+    } catch {
+        // Ignore storage quota or privacy-mode errors
+    }
+};
+
+const pickFreshCategory = (categories: string[], storageKey: string): string => {
+    const recentCategories = readStoredList(storageKey);
+    const available = categories.filter(cat => !recentCategories.includes(cat));
+    const pool = available.length > 0 ? available : categories;
+    const selected = pool[Math.floor(Math.random() * pool.length)];
+    const updated = [selected, ...recentCategories.filter(cat => cat !== selected)].slice(0, MAX_RECENT_CATEGORIES);
+    writeStoredList(storageKey, updated);
+    return selected;
+};
+
+const getRandomVarietyContext = () => {
+    const todayThai = new Intl.DateTimeFormat('th-TH', {
+        day: 'numeric',
+        month: 'long',
+        year: 'numeric',
+        timeZone: 'Asia/Bangkok'
+    }).format(new Date());
+    const varietyCode = `${Date.now().toString(36)}-${Math.floor(1000 + Math.random() * 9000)}`;
+    return { todayThai, varietyCode };
+};
+
+const saveRandomHistory = (storageKey: string, existingHistory: string[], content: string): void => {
+    const snippet = content.replace(/\s+/g, ' ').slice(0, 140);
+    const updatedHistory = [snippet, ...existingHistory.filter(item => item !== snippet)].slice(0, MAX_RANDOM_HISTORY);
+    writeStoredList(storageKey, updatedHistory);
+};
+
 export const generateRandomDharma = async (
     model: ReasoningModelKey = 'gemini-3.8-flash',
     signal?: AbortSignal
 ): Promise<string> => {
-    const prompt = `คุณคือผู้เชี่ยวชาญในพระไตรปิฎก มีความรู้ความเข้าใจในพระพุทธศาสนาอย่างลึกซึ้ง โปรดสุ่มเลือกคำสอน ธรรมบทสั้นๆ หรือชาดกที่น่าสนใจและมีประโยชน์อย่างมากในการดำเนินชีวิตจากพระไตรปิฎกมา 1 เรื่อง 
+    const selectedCategory = pickFreshCategory(DHARMA_CATEGORIES, RANDOM_DHARMA_LAST_CATEGORIES_KEY);
+    const selectedAngle = DHARMA_ANGLES[Math.floor(Math.random() * DHARMA_ANGLES.length)];
+    const recentHistory = readStoredList(RANDOM_DHARMA_HISTORY_KEY);
+    const { todayThai, varietyCode } = getRandomVarietyContext();
 
-ให้อธิบายหลักธรรมคำสอนหรือสรุปเรื่องราวนั้นให้ออกมางดงาม ซาบซึ้ง เข้าใจง่าย และมีพลัง โดยเขียนเป็นข้อความภาษาไทยความยาวประมาณ 2-4 ประโยค 
+    const historyExclusionBlock = recentHistory.length > 0
+        ? `\n\nห้ามสุ่มซ้ำหรือใช้คำสอน พระสูตร ชาดก หรืออุปมาที่เหมือนหรือใกล้เคียงกับเรื่องที่เคยสุ่มไปแล้วด้านล่างนี้โดยเด็ดขาด (ต้องเป็นคนละเรื่อง/คนละบทคำสอนอย่างชัดเจน):\n${recentHistory.map((item, idx) => `${idx + 1}. ${item}`).join('\n')}`
+        : '';
 
-ข้อสำคัญ: 
-- ตอบเฉพาะข้อความเนื้อหาธรรมะ/คำสอนที่สุ่มได้นั้นโดยตรงทันที 
+    const prompt = `คุณคือผู้เชี่ยวชาญในพระไตรปิฎก มีความรู้ความเข้าใจในพระพุทธศาสนาอย่างลึกซึ้ง
+
+บริบทการสุ่มรอบนี้ (วันที่ ${todayThai} | รหัสความหลากหลาย: ${varietyCode}):
+- หมวดหมู่คำสอนบังคับสำหรับรอบนี้: "${selectedCategory}"
+- แนวทางการนำเสนอ: "${selectedAngle}"
+
+โปรดสุ่มเลือกคำสอน ธรรมบทสั้นๆ พระสูตร หรือชาดกจากพระไตรปิฎกที่แปลกใหม่ ไม่จำเจ และตรงกับหมวดหมู่ที่กำหนดไว้ด้านบนมา 1 เรื่อง โดยหลีกเลี่ยงพุทธพจน์ยอดนิยมที่มักถูกยกมาซ้ำบ่อยที่สุด${historyExclusionBlock}
+
+ให้อธิบายหลักธรรมคำสอนหรือสรุปเรื่องราวนั้นให้ออกมางดงาม ซาบซึ้ง เข้าใจง่าย และมีพลัง โดยเขียนเป็นข้อความภาษาไทยความยาวประมาณ 2-4 ประโยค
+
+ข้อสำคัญ:
+- ตอบเฉพาะข้อความเนื้อหาธรรมะ/คำสอนที่สุ่มได้นั้นโดยตรงทันที
 - ไม่ต้องมีคำเกริ่นนำ (เช่น "นี่คือคำสอน..." หรือ "คำสอนที่สุ่มได้คือ...")
 - ไม่ต้องมีสัญลักษณ์พิเศษ, markdown backticks, หัวข้อ หรือคำอธิบายเพิ่มเติมใดๆ นอกเหนือจากตัวเนื้อหาธรรมะที่งดงามนั้น`;
+
     const result = await executeTextTask('generateRandomDharma', prompt, model, undefined, signal);
-    return result.trim();
+    const trimmed = result.trim();
+
+    if (trimmed && !signal?.aborted) {
+        saveRandomHistory(RANDOM_DHARMA_HISTORY_KEY, recentHistory, trimmed);
+    }
+
+    return trimmed;
 };
 
 export const generateRandomNews = async (
     model: ReasoningModelKey = 'gemini-3.8-flash',
     signal?: AbortSignal
 ): Promise<string> => {
-    const prompt = `คุณคือผู้รอบรู้ในข่าวสารและสถานการณ์ปัจจุบันทั้งในประเทศไทยและรอบโลก มีความเข้าอกเข้าใจในประเด็นที่คนไทยกำลังให้ความสนใจ มีอารมณ์ร่วม หรือได้รับผลกระทบในชีวิตประจำวันอย่างแท้จริง โปรดสุ่มเลือกหรือจำลองประเด็นข่าวดังที่เป็นกระแสร้อนแรงในปัจจุบันมา 1 เรื่อง 
+    const selectedCategory = pickFreshCategory(NEWS_CATEGORIES, RANDOM_NEWS_LAST_CATEGORIES_KEY);
+    const selectedAngle = NEWS_ANGLES[Math.floor(Math.random() * NEWS_ANGLES.length)];
+    const recentHistory = readStoredList(RANDOM_NEWS_HISTORY_KEY);
+    const { todayThai, varietyCode } = getRandomVarietyContext();
 
-โดยเน้นข่าวทั่วไปที่ส่งผลกระทบต่อชีวิตความเป็นอยู่ ปากท้อง เศรษฐกิจ สังคม สิ่งแวดล้อม หรือข่าวเด่นที่กระทบต่อความรู้สึกของผู้คนในสังคมไทย (เช่น สถานการณ์ค่าครองชีพ, ข่าวเตือนภัยสังคม, การเปลี่ยนแปลงของสภาพภูมิอากาศที่กระทบผู้คน, นวัตกรรมความปลอดภัย, หรือข่าวประเด็นสังคมที่ชวนขบคิดและสร้างแรงกระเพื่อมทางอารมณ์)
+    const historyExclusionBlock = recentHistory.length > 0
+        ? `\n\nห้ามสุ่มซ้ำหรือนำประเด็น เหตุการณ์ หรือโครงเรื่องที่คล้ายกับข่าวที่เคยสุ่มไปแล้วด้านล่างนี้มาใช้โดยเด็ดขาด (ต้องเป็นเรื่องใหม่คนละประเด็นอย่างชัดเจน):\n${recentHistory.map((item, idx) => `${idx + 1}. ${item}`).join('\n')}`
+        : '';
+
+    const prompt = `คุณคือผู้รอบรู้ในข่าวสารและสถานการณ์ปัจจุบันทั้งในประเทศไทยและรอบโลก มีความเข้าอกเข้าใจในประเด็นที่คนไทยกำลังให้ความสนใจ มีอารมณ์ร่วม หรือได้รับผลกระทบในชีวิตประจำวันอย่างแท้จริง
+
+บริบทการสุ่มรอบนี้ (วันที่ ${todayThai} | รหัสความหลากหลาย: ${varietyCode}):
+- หมวดหมู่บังคับสำหรับรอบนี้: "${selectedCategory}"
+- มุมมองการเล่าเรื่อง: "${selectedAngle}"
+
+โปรดสุ่มเลือกหรือจำลองประเด็นข่าวที่สดใหม่ แปลกใหม่ ไม่จำเจ และตรงกับหมวดหมู่และมุมมองที่กำหนดไว้ด้านบนมา 1 เรื่อง โดยหลีกเลี่ยงพล็อตหรือหัวข้อซ้ำซากเดิมๆ ที่มักถูกพูดถึงบ่อยที่สุด${historyExclusionBlock}
 
 สรุปเนื้อหาข่าวเรื่องนั้นให้เป็นย่อหน้าที่น่าอ่าน กระชับ เข้าถึงความรู้สึกจริง ทรงพลัง และเข้าใจง่าย โดยเขียนเป็นภาษาไทยความยาวประมาณ 2-4 ประโยค
 
@@ -836,8 +1026,15 @@ export const generateRandomNews = async (
 - ตอบเฉพาะส่วนเนื้อข่าวสรุปโดยตรงทันที
 - ไม่ต้องมีคำเกริ่นนำ (เช่น "นี่คือข่าวที่สุ่มได้..." หรือ "รายงานข่าวด่วนวันนี้...")
 - ไม่ต้องมีเครื่องหมายคำพูดพิเศษ, markdown backticks, หรือสัญลักษณ์ประดับเพิ่มเติมใดๆ ทั้งสิ้น`;
+
     const result = await executeTextTask('generateRandomNews', prompt, model, undefined, signal);
-    return result.trim();
+    const trimmed = result.trim();
+
+    if (trimmed && !signal?.aborted) {
+        saveRandomHistory(RANDOM_NEWS_HISTORY_KEY, recentHistory, trimmed);
+    }
+
+    return trimmed;
 };
 
 export const generateDesignFromStory = async (
